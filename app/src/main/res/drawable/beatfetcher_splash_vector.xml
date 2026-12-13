@@ -1,0 +1,32 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:name="note_stem"
+        android:pathData="M43,66 L43,34 L62,29 L62,59"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:trimPathEnd="0" />
+    <path
+        android:name="note_flag"
+        android:pathData="M62,29 C72,31 78,37 78,45"
+        android:strokeColor="#72DCE5"
+        android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:trimPathEnd="0" />
+    <path
+        android:name="note_left"
+        android:pathData="M35,72 C35,67 39,64 44,64 C49,64 52,67 52,71 C52,76 48,79 43,79 C38,79 35,76 35,72 Z"
+        android:fillColor="#B8A2FF"
+        android:fillAlpha="0" />
+    <path
+        android:name="note_right"
+        android:pathData="M54,65 C54,60 58,57 63,57 C68,57 71,60 71,64 C71,69 67,72 62,72 C57,72 54,69 54,65 Z"
+        android:fillColor="#B8A2FF"
+        android:fillAlpha="0" />
+</vector>

@@ -6,8 +6,16 @@
         <item name="colorPrimary">@color/purple_500</item>
         <item name="colorPrimaryDark">@color/purple_700</item>
         <item name="colorAccent">@color/teal_200</item>
+        <item name="android:windowBackground">@color/splash_background</item>
         <!-- Status bar color. -->
         <item name="android:statusBarColor" tools:targetApi="l">@color/purple_700</item>
         <!-- Customize your theme here. -->
+    </style>
+
+    <style name="Theme.YouTubeToMP3.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/splash_background</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/beatfetcher_splash_animated</item>
+        <item name="windowSplashScreenAnimationDuration">1800</item>
+        <item name="postSplashScreenTheme">@style/Theme.YouTubeToMP3</item>
     </style>
 </resources> 

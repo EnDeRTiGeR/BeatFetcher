@@ -1,0 +1,7 @@
+<animated-vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@drawable/beatfetcher_splash_vector">
+    <target android:name="note_stem" android:animation="@animator/splash_stem_build" />
+    <target android:name="note_flag" android:animation="@animator/splash_flag_build" />
+    <target android:name="note_left" android:animation="@animator/splash_note_left" />
+    <target android:name="note_right" android:animation="@animator/splash_note_right" />
+</animated-vector>
