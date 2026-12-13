@@ -1,289 +1,137 @@
 # BeatFetcher
 
-A modern Android application that extracts audio from YouTube and local video files into M4A, and provides a built-in Media Session player. Built with Jetpack Compose + Material 3, MVVM, and Media3.
+BeatFetcher is an Android music downloader and local audio player. It lets users submit supported video links for audio extraction, convert local videos to audio, organize downloaded tracks, and play music with queue, shuffle, playlist, and background playback controls.
 
+> **Content responsibility:** Only download or convert material you have permission to use. Users are responsible for following applicable laws and the source service's terms. This project does not bypass DRM or access controls.
 
-## Features
+## What the app does
 
-- **Two-mode UI (Extractor / Media Session)**: A persistent animated wave header acts as the app’s navigation and mode switch.
-  - Tap / double-tap toggles app mode.
-  - Vertical swipe on the center control toggles Light/Dark variant.
-- **Unified theming**: Light/Dark is a contrast variant; the active mode controls the base hue (Extractor = Purple, Media Session = Blue). The entire UI is tinted from a single resolved `ColorScheme`.
-- **YouTube Audio Extraction**: Extracts audio and converts to M4A (AAC in MP4 container) using Media3 Transformer.
-- **Public Music Visibility**: Saves output into the device's public Music directory via MediaStore (e.g., `Music/`)
-- **Reactive Downloads List**: Room + Flow for live updates as downloads complete or are deleted
-- **Audio Playback**: Built-in player (Media3 ExoPlayer + Media3 Session) supporting content URIs and a foreground playback notification.
-- **Progress & Notifications**: Throttled progress updates
-- **File Management**: Delete downloads (handles both file paths and content URIs)
-- **Local Video Conversion**: Convert local video files to audio-only M4A
-- **Modern UI**: Material 3 with Jetpack Compose
+### Extract and convert audio
 
-## Technical Stack
+- Accepts supported video links in the extractor screen, including links shared to BeatFetcher from another app.
+- Fetches available metadata and audio stream information through NewPipe Extractor.
+- Downloads audio and converts it to M4A (AAC in an MP4 container) using Media3 Transformer.
+- Converts a local video selected by the user into an audio-only M4A file.
+- Saves completed files to the device music library through MediaStore.
+- Shows download and conversion progress, and supports cancelling work.
 
-- **Language**: Kotlin
-- **UI**: Jetpack Compose (Material 3)
-- **Architecture**: MVVM + Repository
-- **DI**: Hilt
-- **Database**: Room + Flow
-- **Networking**: OkHttp
-- **YouTube Extraction**: NewPipe Extractor (`v0.25.1`)
-- **Transform/Playback**: Media3 Transformer (1.4.1) for M4A, Media3 ExoPlayer
-- **Concurrency**: Kotlin Coroutines + Flow
-- **Images**: Coil
-- **Storage**: MediaStore (scoped storage compliant)
-- **Build**: Gradle
+### Manage downloads
 
-## Project Structure
+- Shows the local downloaded library and updates it as files are added or removed.
+- Stores download records in a Room database.
+- Detects duplicate requests for the same video while work is queued or active, and cleans up duplicate library records where safe.
+- Keeps background download work in WorkManager so it can continue when the app screen is left or the user switches apps.
+- Limits transfers to one at a time on metered connections and allows up to three concurrent transfers on unmetered Wi-Fi.
 
-```bash
+### Play and organize music
+
+- Plays local audio through Media3 ExoPlayer and a MediaSession-backed playback service.
+- Continues playback with foreground media controls and a system notification when the app is backgrounded.
+- Supports play/pause, next/previous, shuffle, queue management, and saving playback order as a playlist.
+- Provides a separate playlist area for saved playback orders, including a shuffled order.
+- Lets users mark recordings or other audio they do not want included in normal music playback.
+- Supports light and dark appearances, with colors adapted to the active app mode.
+
+## Screens and navigation
+
+BeatFetcher has two primary modes, switched using the animated header control:
+
+- **Extractor:** enter or share a link, preview available information, and start a download or conversion.
+- **Media player:** browse local audio, view now playing, manage the queue, and open saved playlists.
+
+The header also provides the appearance variant gesture. The UI is built with Jetpack Compose and Material 3; new screens should use the existing theme colors and components.
+
+## Project structure
+
+```text
 app/src/main/java/com/example/youtubetomp3/
-├── data/                    # Data layer
-│   ├── AppDatabase.kt      # Room database
-│   ├── DownloadDao.kt      # Data access objects
-│   └── DownloadItem.kt     # Data entities
-├── di/                     # Dependency injection
-│   └── AppModule.kt        # Hilt modules
-├── newpipe/                # NewPipe integration
-│   └── NewPipeLinkProcessor.kt
-├── repository/             # Repository layer
-│   └── DownloadRepository.kt
-├── service/                # Business logic services
-│   ├── AudioPlayerService.kt
-│   ├── DownloadService.kt
-│   ├── AudioDownloadService.kt
-│   ├── AudioExtractor.kt
-│   └── PlaybackForegroundService.kt
-├── ui/                     # UI layer
-│   ├── MainUiState.kt
-│   ├── MainViewModel.kt
-│   ├── MediaPlayerScreen.kt
-│   └── YouTubePlayerPreview.kt
-├── util/                   # Utilities
-│   ├── AppearanceBridge.kt
-│   ├── UpdateActionReceiver.kt
-│   └── UpdateChecker.kt
-├── MainActivity.kt         # Main activity
-└── BeatFetcher.kt         # Application class
+├── data/          Room entities/database and preference helpers
+├── di/            Hilt dependency injection setup
+├── newpipe/       NewPipe link and stream processing
+├── repository/    Download data access and persistence
+├── service/       Download worker, conversion, playback, and media session services
+├── ui/            Compose screens, UI state, and ViewModel
+├── util/          Update, appearance, and shared utility code
+├── BeatFetcher.kt Application class
+└── MainActivity.kt App entry point, navigation, and system integration
 ```
 
-## Setup Instructions
+Resources such as themes, splash screen assets, icons, and strings live under `app/src/main/res/`. Gradle wrapper files and project-level configuration live in the repository root and `gradle/`.
 
-### Prerequisites
+## Architecture and data flow
 
-- Android Studio (Koala or later recommended)
-- Android SDK 30+ (Android 11+)
+The app uses a UI / ViewModel / repository design with Hilt dependency injection:
 
-### Installation
+1. The Compose UI sends user actions to `MainViewModel`.
+2. The ViewModel validates input, checks duplicate work, and schedules persistent downloads with WorkManager.
+3. `YouTubeDownloadWorker` coordinates metadata and stream lookup with the NewPipe integration, then delegates downloading and M4A conversion to `AudioDownloadService`.
+4. Completed files are written to MediaStore and recorded through the repository and Room database.
+5. Room flows update the UI library; playback is handled by `AudioPlayerService` and exposed to Android through the playback foreground service and MediaSession.
 
-- Option A — Build from source
-  1. Clone the repository in your desired project folder
+Network-aware concurrency is centralized in the download worker. WorkManager owns durable download scheduling; the playback service owns ongoing audio playback. These are separate lifecycles so leaving the UI does not stop either task.
 
-     ```bash
-     git clone https://github.com/EnDeRTiGeR/BeatFetcher.git
-     ```
+## Build and run
 
-  2. Build and install on a connected device/emulator
-     - macOS/Linux:
+### Requirements
 
-       ```bash
-       ./gradlew build
-       ./gradlew installDebug
-       ```
+- Android Studio with Android SDK Platform 37 and the Android build tools required by the Android Gradle Plugin.
+- JDK 17 to run Gradle, as configured in `gradle.properties`.
+- JDK 21 available for the configured Kotlin/Java toolchain.
+- Android device or emulator running Android 11 (API 30) or later.
 
-     - Windows:
+The application ID is `com.beatfetcher.ytmp3`. The module currently targets SDK 37, has minimum SDK 30, and declares version `2.1.4` (version code `14`).
 
-       ```bash
-       gradlew.bat build
-       gradlew.bat installDebug
-       ```
+### Build a debug APK
 
-     - Or install a built APK via ADB:
+From the repository root:
 
-       ```bash
-       adb install -r app/build/outputs/apk/debug/app-debug.apk
-       ```
+```bash
+# Windows
+./gradlew.bat :app:assembleDebug
 
-- Option B — Install APK from Releases
-  1. Download the latest APK from the Releases section:
-     <https://github.com/EnDeRTiGeR/BeatFetcher/releases/latest>
-  2. On your Android device, allow “Install unknown apps” for your browser or file manager if prompted
-  3. Open the APK to install, then launch BeatFetcher
+# macOS / Linux
+./gradlew :app:assembleDebug
+```
 
-## Usage
+The APK is written beneath `app/build/outputs/apk/debug/`. To install on a connected device:
 
-### UI Modes + Theme Gestures
+```bash
+./gradlew.bat :app:installDebug
+```
 
-- **Extractor mode**: Used for URL input, preview, and conversion.
-- **Media Session mode**: Used for playback and library/now-playing UI.
-- **Switch mode**: Use the center control in the animated wave header.
-  - Extractor -> Media Session: tap.
-  - Media Session -> Extractor: double-tap.
-- **Switch Light/Dark variant**: vertical swipe on the center control.
+Use `./gradlew` instead of `./gradlew.bat` on macOS or Linux. You can also open the repository in Android Studio and run the `app` configuration.
 
-### Downloading YouTube Videos
+### Release builds
 
-1. **Paste/Share URL**: After copying the URL from youtube, tap the Paste icon; or share URL to the app
-2. **Preview Video**: A video preview appears when a valid URL is present
-3. **Start Download**: Tap "Convert" to begin extraction and conversion to M4A
-4. **Monitor Progress**: Watch progress with throttled updates
-5. **Access Files**: Downloads are inserted into the public Music directory via MediaStore (e.g., `Music/`)
+Release signing is optional for local builds. To sign a release, provide `RELEASE_STORE_FILE`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, and `RELEASE_KEY_PASSWORD` as Gradle project properties or through a secure CI secret configuration. Do not commit keystores, signing passwords, or private keys. Configure release signing in your own environment before distributing a release.
 
-### Playing Downloaded Audio
+## Permissions and Android behavior
 
-1. **View Downloads**: See all downloaded files in the app
-2. **Play Audio**: Tap the play button to start playback
-3. **Control Playback**: Use pause/stop controls as needed
-4. **Delete Files**: Remove unwanted downloads with the delete button
+The manifest declares network access and network-state access for extraction and connection-aware scheduling; notification and foreground-service permissions for downloads and playback; media read permissions for library access; and package-install permission for the in-app update installation flow. Android controls when runtime permissions are required and may display system confirmation before installing an update.
 
-### Converting Local Videos
+The app uses MediaStore for public music output and scoped storage on modern Android versions. Background download execution is managed by WorkManager, while active playback uses a media playback foreground service. Battery restrictions and manufacturer-specific background policies can still affect when Android schedules deferred work.
 
-1. **Select Video**: Choose a local video file to convert
-2. **Start Conversion**: It will automatically begin conversion to M4A
-3. **Monitor Progress**: Watch progress with throttled updates
-4. **Access Files**: Converted files are inserted into the public Music directory via MediaStore (e.g., `Music/local audio.m4a`)
+## Main technologies
 
-## Architecture
+- Kotlin and Coroutines / Flow
+- Jetpack Compose and Material 3
+- AndroidX lifecycle, Navigation Compose, and WorkManager
+- Hilt dependency injection
+- Room and DataStore Preferences
+- Media3 ExoPlayer, MediaSession, and Transformer
+- NewPipe Extractor for supported source metadata and stream discovery
+- OkHttp and Coil
 
-### MVVM Pattern
+Plugin and dependency versions are maintained in the Gradle files; consult those files for the authoritative current versions.
 
-- **Model**: Data entities and repositories
-- **View**: Compose UI components
-- **ViewModel**: Business logic and state management
+## Development notes
 
-### Dependency Injection
+- Keep new UI aligned with the app's Compose theme rather than hardcoding colors.
+- Preserve the separation between persistent download work and playback service lifecycle.
+- Use unique WorkManager work for a video so repeated taps do not schedule duplicate downloads.
+- Keep database entity/schema changes in sync with Room configuration and migration behavior.
+- Do not commit generated output (`build/`, `.gradle/`), local machine configuration (`local.properties`), APK/AAB files, or signing credentials. The repository `.gitignore` covers these common items.
 
-Uses Hilt for dependency injection with modules for:
+## License and third-party notices
 
-- Network services
-- Database access
-- Audio services
-- YouTube extraction
-
-### Data Flow
-
-1. User enters YouTube URL
-2. ViewModel extracts video ID
-3. NewPipe Extractor fetches stream info and metadata
-4. AudioDownloadService downloads audio via OkHttp and converts to M4A with Media3 Transformer
-5. DownloadRepository saves file information
-6. UI updates with progress and completion
-
-## Key Components
-
-### Extraction & Transform
-
-Handles YouTube stream extraction and audio transform to M4A:
-
-- URL/video ID parsing and metadata lookup
-- Stream info via NewPipe Extractor
-- M4A (AAC/MP4) output using Media3 Transformer
-- Progress tracking, cancellation and error handling
-
-### DownloadService
-
-Background service for file downloads:
-
-- Foreground service with notifications
-- Progress updates
-- File management
-- Error handling
-
-### PlaybackForegroundService
-
-Foreground service used for playback controls and notification artwork. Notification visuals are theme-driven via a lightweight bridge (`AppearanceBridge`) to carry the resolved scheme colors outside of Compose.
-
-### AudioPlayerService
-
-Audio playback functionality:
-
-- Media3 ExoPlayer integration
-- Playback controls
-- Audio session management
-
-### Local Video Conversion (within AudioDownloadService)
-
-Local video conversion functionality implemented inside `AudioDownloadService.convertLocalVideoToAudio()`:
-
-- Media3 Transformer integration
-- Progress updates
-- File management
-- Error handling
-
-## Permissions
-
-The app requires the following permissions:
-
-- `INTERNET`: For network access
-- `POST_NOTIFICATIONS` (Android 13+): For progress notifications
-- `FOREGROUND_SERVICE`: For foreground work during downloads
-- `FOREGROUND_SERVICE_MEDIA_PLAYBACK`: For playback foreground service
-- `FOREGROUND_SERVICE_DATA_SYNC`: For download foreground service
-- `READ_MEDIA_AUDIO` (Android 13+): For reading media when needed
-- `READ_MEDIA_VIDEO`: For video preview / local video selection where applicable
-- `READ_EXTERNAL_STORAGE` / `WRITE_EXTERNAL_STORAGE` (legacy devices only): Not required on Android 10+ with MediaStore
-- `ACCESS_NETWORK_STATE`: For connectivity checks
-
-## Build Configuration
-
-### Gradle Configuration
-
-- **Compile SDK**: 36
-- **Min SDK**: 30 (Android 11)
-- **Target SDK**: 36
-- **Kotlin Version**: 2.0.21
-- **Compose Version**: 1.7.3
-
-App ID: `com.beatfetcher.ytmp3`
-
-### Dependencies
-
-Key dependencies include:
-
-- Jetpack Compose UI components
-- Hilt for dependency injection
-- Room for database
-- OkHttp for networking
-- Media3 (Transformer, ExoPlayer)
-- Coil for image loading
-
-## Development Notes
-
-### YouTube Download Limitations
-
-Downloading or converting YouTube content may be restricted by YouTube's Terms of Service and local laws. This app relies on the NewPipe Extractor to discover stream URLs and uses Media3 Transformer to generate M4A output. Ensure you only download content you have rights to use. For production deployments, consider:
-
-1. Verifying compliance with YouTube's TOS and local regulations
-2. Providing clear user guidance and enforcement for permitted content
-3. Supporting additional formats/bitrates as allowed
-4. Hardening error handling for region/age/DRM-restricted videos
-
-
-## Contributing
-
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Add tests if applicable
-5. Submit a pull request
-
-## License
-
-This project is licensed under the GNU General Public License v3.0 (GPL-3.0). See the `LICENSE` file for details. The choice of GPL-3.0 ensures compliance with the NewPipe Extractor’s strong copyleft requirements.
-
-## Third-Party Notices
-
-This project uses third-party components. See `THIRD_PARTY_NOTICES.md` for details, including:
-
-- NewPipe Extractor — GPL-3.0 — <https://github.com/TeamNewPipe/NewPipeExtractor>
-- AndroidX Media3 (Transformer, ExoPlayer) — Apache-2.0 — <https://developer.android.com/jetpack/androidx/releases/media3>
-
-## Terms & Conditions
-
-- You are responsible for ensuring you have the rights to download and convert any content.
-- Use of this app must comply with YouTube's Terms of Service and applicable copyright laws.
-- Do not download DRM-protected or restricted content, or redistribute copyrighted works without permission.
-- The software is provided "as is" without warranty of any kind. By using this app, you agree to these terms.
-
-## Disclaimer
-
-This application is for educational purposes. Users should respect YouTube's terms of service and copyright laws when downloading content. The developers are not responsible for any misuse of this application.
+See [`LICENSE`](LICENSE) for the project license and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for third-party component notices and licenses. Review those files before redistributing the app or its dependencies.
