@@ -65,19 +65,28 @@ class UpdateManager @Inject constructor(
     }
 
     private fun isNewer(latest: String, current: String): Boolean {
-        // Try semantic compare vMAJOR.MINOR.PATCH, fallback to string compare
-        fun parse(v: String): List<Int> = v.trim().trimStart('v', 'V')
-            .split('.')
-            .mapNotNull { it.toIntOrNull() }
-        val l = parse(latest)
-        val c = parse(current)
+        // GitHub tags commonly use a leading "v" while BuildConfig.VERSION_NAME does not.
+        // Compare their numeric components so v2.1.4 and 2.1.4 are treated as the same release.
+        fun parse(v: String): List<Int>? {
+            val match = Regex("^[vV]?(\\d+(?:\\.\\d+)*)(?:[-+][0-9A-Za-z.-]+)?$")
+                .matchEntire(v.trim()) ?: return null
+            return match.groupValues[1].split('.').map { it.toIntOrNull() ?: return null }
+        }
+
+        val l = parse(latest) ?: run {
+            Log.w(TAG, "Cannot compare unrecognized latest release version: $latest")
+            return false
+        }
+        val c = parse(current) ?: run {
+            Log.w(TAG, "Cannot compare unrecognized installed version: $current")
+            return false
+        }
         for (i in 0 until maxOf(l.size, c.size)) {
             val li = l.getOrElse(i) { 0 }
             val ci = c.getOrElse(i) { 0 }
             if (li != ci) return li > ci
         }
-        // If equal numerically but strings differ, fallback to inequality check
-        return latest != current
+        return false
     }
 
     private data class Release(val tag: String, val htmlUrl: String, val apkUrl: String?)
