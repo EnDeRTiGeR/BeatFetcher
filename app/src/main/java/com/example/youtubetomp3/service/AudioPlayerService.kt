@@ -7,6 +7,7 @@ import android.content.IntentFilter
 import android.content.BroadcastReceiver
 import android.os.Build
 import android.provider.MediaStore
+import android.app.PendingIntent
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.AudioAttributes
@@ -28,8 +29,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
+import com.example.youtubetomp3.MainActivity
 
 @Singleton
 class AudioPlayerService @Inject constructor(
@@ -45,6 +48,11 @@ class AudioPlayerService @Inject constructor(
     private var wasPlayingBeforeBluetoothDisconnect = false
     private var autoCloseJob: Job? = null
     private var pausedDueToBluetoothDisconnect = false
+    private var forcedNextPath: String? = null
+    private var forcedNextStarted = false
+    private var shouldRestoreShuffleAfterForcedNext = false
+    private var fadeJob: Job? = null
+    private var metadataJob: Job? = null
     
     private val _playerState = MutableStateFlow(PlayerState())
     val playerState: StateFlow<PlayerState> = _playerState.asStateFlow()
@@ -56,11 +64,14 @@ class AudioPlayerService @Inject constructor(
         private const val AUTO_CLOSE_DELAY_MS = 5 * 60 * 1000L // 5 minutes
     }
     
-    init {
+    /** Build playback resources only after the user asks to play or queue audio. */
+    private fun ensurePlayer(): ExoPlayer {
+        exoPlayer?.let { return it }
         initializePlayer()
         registerBluetoothReceiver()
+        return checkNotNull(exoPlayer)
     }
-    
+
     private fun initializePlayer() {
         exoPlayer = ExoPlayer.Builder(context).build().apply {
             val audioAttributes = AudioAttributes.Builder()
@@ -74,12 +85,28 @@ class AudioPlayerService @Inject constructor(
                     updateStateFromPlayer()
                     if (exoPlayer?.isPlaying == true) startPositionUpdates() else stopPositionUpdates()
                     if (playbackState == Player.STATE_ENDED) {
-                        _events.tryEmit(PlayerEvent.TrackEnded)
+                        _events.tryEmit(
+                            PlayerEvent.TrackEnded(
+                                finishedPath = _playerState.value.currentFilePath,
+                                autoAdvanced = false
+                            )
+                        )
                     }
                 }
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                    val previousPath = _playerState.value.currentFilePath
                     updateStateFromPlayer()
                     ensureRichMetadataForCurrent()
+                    handleForcedNextTransition(mediaItem)
+                    // ExoPlayer advances mid-playlist without STATE_ENDED; notify so user-queue handoff can run.
+                    if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                        _events.tryEmit(
+                            PlayerEvent.TrackEnded(
+                                finishedPath = previousPath,
+                                autoAdvanced = true
+                            )
+                        )
+                    }
                 }
                 
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -109,8 +136,30 @@ class AudioPlayerService @Inject constructor(
             })
         }
         exoPlayer?.let { player ->
-            mediaSession = MediaSession.Builder(context, player).build()
+            val activityIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+            val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+            val sessionActivity = PendingIntent.getActivity(context, 0, activityIntent, pendingFlags)
+            mediaSession = MediaSession.Builder(context, player)
+                .setSessionActivity(sessionActivity)
+                .build()
         }
+    }
+
+    private fun ensureMediaSession() {
+        val player = ensurePlayer()
+        if (mediaSession != null) return
+        val activityIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+        val sessionActivity = PendingIntent.getActivity(context, 0, activityIntent, pendingFlags)
+        mediaSession = MediaSession.Builder(context, player)
+            .setSessionActivity(sessionActivity)
+            .build()
     }
     
     fun playAudio(filePath: String) {
@@ -118,16 +167,19 @@ class AudioPlayerService @Inject constructor(
             // Cancel auto-close timer when user starts playing
             cancelAutoCloseTimer()
             pausedDueToBluetoothDisconnect = false
-            
+            val player = ensurePlayer()
+            ensureMediaSession()
+            player.volume = 1f
+
             val uri = Uri.parse(filePath)
-            exoPlayer?.apply {
+            player.apply {
                 val currentItem = currentMediaItem
                 val isSameItem = currentItem?.localConfiguration?.uri == uri
                 if (!isSameItem) {
                     // New item or first play: replace, reset position, and prepare
                     stop()
                     // Set a MediaItem immediately so MediaSession/Bluetooth has title metadata.
-                    val item = buildRichMediaItem(uri)
+                    val item = buildBasicMediaItem(uri)
                     setMediaItem(item, /* startPositionMs= */ 0)
                     prepare()
                     lastKnownPosition = 0L
@@ -142,6 +194,7 @@ class AudioPlayerService @Inject constructor(
                 }
                 play()
             }
+            enrichCurrentMetadataAsync()
             startPlaybackServiceIfNeeded()
             
             _playerState.value = _playerState.value.copy(
@@ -178,7 +231,9 @@ class AudioPlayerService @Inject constructor(
         // Cancel auto-close timer when user resumes playback
         cancelAutoCloseTimer()
         pausedDueToBluetoothDisconnect = false
-        
+        ensureMediaSession()
+        exoPlayer?.volume = 1f
+
         exoPlayer?.let { player ->
             if (lastKnownPosition > 0L) player.seekTo(lastKnownPosition)
             player.play()
@@ -191,18 +246,48 @@ class AudioPlayerService @Inject constructor(
     fun stopAudio() {
         cancelAutoCloseTimer()
         pausedDueToBluetoothDisconnect = false
-        
+        fadeJob?.cancel()
+        fadeJob = null
+
         exoPlayer?.stop()
+        exoPlayer?.volume = 1f
         lastKnownPosition = 0L
         // Release MediaSession so the system media controls/notification disappear
         mediaSession?.release()
         mediaSession = null
         _playerState.value = _playerState.value.copy(
             currentFilePath = null,
-            isPlaying = false
+            isPlaying = false,
+            positionMs = 0L,
+            artworkData = null
         )
         stopPositionUpdates()
         stopPlaybackService()
+    }
+
+    /**
+     * Smoothly fade volume then fully stop playback and clear the active session.
+     * @param durationMs fade length (recommended 300–800ms)
+     */
+    fun fadeOutAndStop(durationMs: Long = 500L, onDone: (() -> Unit)? = null) {
+        fadeJob?.cancel()
+        fadeJob = scope.launch {
+            val player = exoPlayer
+            if (player == null) {
+                stopAudio()
+                onDone?.invoke()
+                return@launch
+            }
+            val startVol = player.volume.coerceIn(0f, 1f)
+            val steps = 16
+            val stepMs = (durationMs / steps).coerceAtLeast(16L)
+            for (i in 1..steps) {
+                player.volume = startVol * (1f - i.toFloat() / steps.toFloat())
+                delay(stepMs)
+            }
+            stopAudio()
+            onDone?.invoke()
+        }
     }
     
     fun seekTo(position: Long) {
@@ -318,6 +403,45 @@ class AudioPlayerService @Inject constructor(
 
     fun getPlayer(): ExoPlayer? = exoPlayer
     fun getMediaSession(): MediaSession? = mediaSession
+
+    fun getQueuePaths(): List<String> {
+        val player = exoPlayer ?: return emptyList()
+        return try {
+            (0 until player.mediaItemCount).mapNotNull { i ->
+                player.getMediaItemAt(i).localConfiguration?.uri?.toString()
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun getQueueCurrentIndex(): Int {
+        val player = exoPlayer ?: return -1
+        return try { player.currentMediaItemIndex } catch (_: Exception) { -1 }
+    }
+
+    /** Returns the active item and the remaining items in the exact order ExoPlayer will visit them. */
+    fun getCurrentPlaybackOrderPaths(): List<String> {
+        val player = exoPlayer ?: return emptyList()
+        return try {
+            val timeline = player.currentTimeline
+            if (timeline.isEmpty) return emptyList()
+            var index = player.currentMediaItemIndex.takeIf { it in 0 until timeline.windowCount }
+                ?: timeline.getFirstWindowIndex(player.shuffleModeEnabled)
+            val paths = mutableListOf<String>()
+            val seen = mutableSetOf<Int>()
+            while (index in 0 until timeline.windowCount && seen.size < timeline.windowCount) {
+                if (!seen.add(index)) break
+                player.getMediaItemAt(index).localConfiguration?.uri?.toString()?.let(paths::add)
+                val next = timeline.getNextWindowIndex(index, Player.REPEAT_MODE_OFF, player.shuffleModeEnabled)
+                // Save the whole generated shuffle cycle, starting from the current song.
+                index = if (next >= 0) next else timeline.getFirstWindowIndex(player.shuffleModeEnabled)
+            }
+            paths
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
     
     private fun startPositionUpdates() {
         if (positionJob?.isActive == true) return
@@ -388,22 +512,27 @@ class AudioPlayerService @Inject constructor(
 
     // --- Queue/Playlist controls ---
     fun setQueue(paths: List<String>, startIndex: Int) {
-        val player = exoPlayer ?: return
         try {
-            val items = paths.mapIndexed { index, p ->
-                val uri = Uri.parse(p)
-                if (index == startIndex) buildRichMediaItem(uri) else buildBasicMediaItem(uri)
-            }
+            val player = ensurePlayer()
+            clearForcedNextState()
+            ensureMediaSession()
+            player.volume = 1f
+            val items = paths.map { p -> buildBasicMediaItem(Uri.parse(p)) }
             player.stop()
             player.clearMediaItems()
             player.setMediaItems(items, startIndex, /*startPositionMs=*/0)
             player.prepare()
             player.play()
+            enrichCurrentMetadataAsync()
             startPlaybackServiceIfNeeded()
         } catch (_: Exception) { }
     }
 
     fun setShuffle(enabled: Boolean) {
+        if (!enabled) {
+            // User explicitly turned shuffle off; don't auto-restore later.
+            shouldRestoreShuffleAfterForcedNext = false
+        }
         exoPlayer?.shuffleModeEnabled = enabled
     }
 
@@ -413,22 +542,119 @@ class AudioPlayerService @Inject constructor(
 
     fun skipToNext() { exoPlayer?.seekToNextMediaItem() }
     fun skipToPrevious() { exoPlayer?.seekToPreviousMediaItem() }
+    fun playPrevious(restartThresholdMs: Long): Boolean {
+        val player = exoPlayer ?: return false
+        return try {
+            if (player.currentPosition >= restartThresholdMs) {
+                player.seekTo(0L)
+                player.playWhenReady = true
+                player.play()
+                true
+            } else {
+                val timeline = player.currentTimeline
+                val current = player.currentMediaItemIndex
+                if (timeline.isEmpty || current !in 0 until timeline.windowCount || timeline.windowCount < 2) {
+                    false
+                } else {
+                    val previous = timeline.getPreviousWindowIndex(current, Player.REPEAT_MODE_OFF, player.shuffleModeEnabled)
+                    val target = if (previous >= 0) previous else timeline.getLastWindowIndex(player.shuffleModeEnabled)
+                    if (target !in 0 until timeline.windowCount || target == current) false else {
+                        player.seekTo(target, 0L)
+                        player.playWhenReady = true
+                        player.play()
+                        true
+                    }
+                }
+            }
+        } catch (_: Exception) { false }
+    }
+    fun playQueueItem(filePath: String): Boolean {
+        val player = exoPlayer ?: return false
+        val uri = Uri.parse(filePath)
+        val index = (0 until player.mediaItemCount).firstOrNull { i ->
+            player.getMediaItemAt(i).localConfiguration?.uri == uri
+        } ?: return false
+        clearForcedNextState()
+        player.seekTo(index, 0L)
+        player.playWhenReady = true
+        player.play()
+        return true
+    }
 
-    fun addToQueue(filePath: String) {
-        val player = exoPlayer ?: return
+    fun addToQueue(filePath: String, insertAfterPath: String? = null) {
         try {
+            val player = ensurePlayer()
             val uri = Uri.parse(filePath)
-            player.addMediaItem(buildBasicMediaItem(uri))
+            if (player.currentMediaItem?.localConfiguration?.uri == uri) return
+            // Keep queue deterministic and place user additions directly after the current
+            // user queue tail, ahead of the source playlist's remaining tracks.
+            val existingIndex = (0 until player.mediaItemCount).firstOrNull { i ->
+                player.getMediaItemAt(i).localConfiguration?.uri == uri
+            }
+            if (existingIndex != null) {
+                player.removeMediaItem(existingIndex)
+            }
+            val anchorUri = insertAfterPath?.let { Uri.parse(it) }
+            val anchorIndex = anchorUri?.let { anchor ->
+                (0 until player.mediaItemCount).firstOrNull { i ->
+                    player.getMediaItemAt(i).localConfiguration?.uri == anchor
+                }
+            }
+            val insertIndex = anchorIndex?.plus(1) ?: (player.currentMediaItemIndex + 1).coerceAtLeast(0)
+            player.addMediaItem(insertIndex.coerceAtMost(player.mediaItemCount), buildBasicMediaItem(uri))
+            if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) {
+                player.prepare()
+            }
         } catch (_: Exception) { }
     }
 
     fun playNextInQueue(filePath: String) {
-        val player = exoPlayer ?: return
         try {
+            val player = ensurePlayer()
             val uri = Uri.parse(filePath)
+            if (player.currentMediaItem?.localConfiguration?.uri == uri) return
+            // Ensure single upcoming "play next": remove duplicate existing queue entry first.
+            val existingIndex = (0 until player.mediaItemCount).firstOrNull { i ->
+                player.getMediaItemAt(i).localConfiguration?.uri == uri
+            }
+            if (existingIndex != null) {
+                player.removeMediaItem(existingIndex)
+            }
             val idx = (player.currentMediaItemIndex + 1).coerceAtLeast(0)
             player.addMediaItem(idx, buildBasicMediaItem(uri))
+
+            // If shuffle is enabled, temporarily disable it so this inserted item is guaranteed next.
+            if (player.shuffleModeEnabled) {
+                shouldRestoreShuffleAfterForcedNext = true
+                player.shuffleModeEnabled = false
+            }
+            forcedNextPath = filePath
+            forcedNextStarted = false
         } catch (_: Exception) { }
+    }
+
+    private fun handleForcedNextTransition(mediaItem: MediaItem?) {
+        val target = forcedNextPath ?: return
+        val current = mediaItem?.localConfiguration?.uri?.toString()
+        if (!forcedNextStarted) {
+            if (current == target) {
+                forcedNextStarted = true
+            }
+            return
+        }
+        // Forced-next song has been played and we moved away from it; restore shuffle behavior.
+        if (current != target) {
+            if (shouldRestoreShuffleAfterForcedNext) {
+                exoPlayer?.shuffleModeEnabled = true
+            }
+            clearForcedNextState()
+        }
+    }
+
+    private fun clearForcedNextState() {
+        forcedNextPath = null
+        forcedNextStarted = false
+        shouldRestoreShuffleAfterForcedNext = false
     }
 
     fun setCurrentArtwork(artworkData: ByteArray?) {
@@ -497,16 +723,16 @@ class AudioPlayerService @Inject constructor(
         var artist: String? = ms?.artist
         var album: String? = ms?.album
         var artData: ByteArray? = null
+        val mmr = MediaMetadataRetriever()
         try {
-            val mmr = MediaMetadataRetriever()
             mmr.setDataSource(context, uri)
             // Only override if MediaStore didn't provide values
             if (title.isNullOrBlank()) title = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
             if (artist.isNullOrBlank()) artist = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
             if (album.isNullOrBlank()) album = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
             artData = mmr.embeddedPicture
-            mmr.release()
         } catch (_: Exception) { }
+        finally { try { mmr.release() } catch (_: Exception) { } }
 
         val displayTitle = when {
             !title.isNullOrBlank() -> title
@@ -533,23 +759,46 @@ class AudioPlayerService @Inject constructor(
     )
 
     sealed class PlayerEvent {
-        object TrackEnded : PlayerEvent()
+        data class TrackEnded(
+            val finishedPath: String?,
+            val autoAdvanced: Boolean
+        ) : PlayerEvent()
         object AutoClosed : PlayerEvent()
     }
 
     private fun ensureRichMetadataForCurrent() {
         val player = exoPlayer ?: return
-        val idx = player.currentMediaItemIndex
-        if (idx < 0) return
         val cur = player.currentMediaItem ?: return
         val hasArt = cur.mediaMetadata.artworkData != null
         val hasArtist = cur.mediaMetadata.artist != null
         if (hasArt && hasArtist) return
         val uri = cur.localConfiguration?.uri ?: return
-        try {
-            val rich = buildRichMediaItem(uri)
-            player.replaceMediaItem(idx, rich)
-        } catch (_: Exception) { }
+        enrichCurrentMetadataAsync(uri)
+    }
+
+    /** Query MediaStore and embedded artwork off the UI thread, then enrich the still-current item. */
+    private fun enrichCurrentMetadataAsync(expectedUri: Uri? = null) {
+        val player = exoPlayer ?: return
+        val item = player.currentMediaItem ?: return
+        val uri = expectedUri ?: item.localConfiguration?.uri ?: return
+        val expectedPath = uri.toString()
+        if (item.localConfiguration?.uri?.toString() != expectedPath) return
+        metadataJob?.cancel()
+        metadataJob = scope.launch {
+            val richItem = try {
+                withContext(Dispatchers.IO) { buildRichMediaItem(uri) }
+            } catch (_: Exception) {
+                return@launch
+            }
+            val activePlayer = exoPlayer ?: return@launch
+            val activeItem = activePlayer.currentMediaItem ?: return@launch
+            if (activeItem.localConfiguration?.uri?.toString() == expectedPath) {
+                val index = activePlayer.currentMediaItemIndex
+                if (index >= 0) {
+                    try { activePlayer.replaceMediaItem(index, richItem) } catch (_: Exception) { }
+                }
+            }
+        }
     }
 
     private fun startPlaybackServiceIfNeeded() {

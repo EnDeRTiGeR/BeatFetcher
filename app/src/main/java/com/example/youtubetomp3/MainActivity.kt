@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import android.widget.Toast
@@ -33,6 +34,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.WifiOff
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Menu
@@ -45,6 +47,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
@@ -70,6 +73,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.draw.clipToBounds
 import android.graphics.RenderEffect
@@ -98,6 +102,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.ExperimentalMaterial3Api
 import dagger.hilt.android.AndroidEntryPoint
 import com.example.youtubetomp3.ui.MainViewModel
+import com.example.youtubetomp3.ui.DownloadQueueCardState
 import com.example.youtubetomp3.ui.MediaPlayerScreen
 import com.example.youtubetomp3.data.appDataStore
 import com.example.youtubetomp3.util.formatTime
@@ -105,6 +110,7 @@ import com.example.youtubetomp3.data.DownloadItem
 import com.example.youtubetomp3.ui.YouTubePlayerPreview
 import com.example.youtubetomp3.util.UpdateManager
 import com.example.youtubetomp3.util.AppearanceBridge
+import coil.compose.AsyncImage
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -384,7 +390,7 @@ private fun PersistentWaveHeader(
             fun drawWaveBand(x0: Float, x1: Float, mirror: Boolean) {
                 if (x1 <= x0) return
                 val span = (x1 - x0)
-                val steps = 46
+                val steps = 32
                 val dx = span / steps
 
                 val weights = floatArrayOf(1.00f, 0.72f, 0.46f)
@@ -542,55 +548,130 @@ private fun PersistentWaveHeader(
     }
 
 @Composable
-private fun SplashScreen(progress: Float) {
-    val scale = remember { Animatable(0.85f) }
+private fun SplashScreen(onFinished: () -> Unit) {
+    val timeline = remember { Animatable(0f) }
+    val density = LocalDensity.current
     LaunchedEffect(Unit) {
-        scale.animateTo(1f, animationSpec = tween(durationMillis = 800, easing = LinearEasing))
+        timeline.animateTo(1f, animationSpec = tween(3600, easing = LinearEasing))
+        onFinished()
     }
-    val ring = rememberInfiniteTransition(label = "ring")
-    val sweep by ring.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "sweep"
-    )
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Box(modifier = Modifier.size(120.dp), contentAlignment = Alignment.Center) {
-            // Capture theme color in composable scope; use inside Canvas draw scope
-            val primaryColor = MaterialTheme.colorScheme.primary
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val stroke = 8.dp.toPx()
-                drawArc(
-                    color = primaryColor,
-                    startAngle = -90f,
-                    sweepAngle = sweep,
-                    useCenter = false,
-                    style = Stroke(width = stroke)
+    val t = timeline.value
+    val colorMix = (t / 0.34f).coerceIn(0f, 1f)
+    val blackWipe = ((t - 0.26f) / 0.23f).coerceIn(0f, 1f)
+    val logoBuild = ((t - 0.43f) / 0.23f).coerceIn(0f, 1f)
+    val wordmarkReveal = ((t - 0.86f) / 0.14f).coerceIn(0f, 1f)
+    val purple = Color(0xFF7C3AED)
+    val blue = Color(0xFF2563EB)
+    val aqua = Color(0xFF12B8C7)
+    val magenta = Color(0xFFCE39C8)
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val mixedA = androidx.compose.ui.graphics.lerp(purple, blue, colorMix)
+            val mixedB = androidx.compose.ui.graphics.lerp(magenta, aqua, colorMix)
+            drawRect(
+                brush = Brush.linearGradient(
+                    colors = listOf(mixedA, mixedB, androidx.compose.ui.graphics.lerp(blue, purple, colorMix)),
+                    start = Offset(size.width * colorMix, 0f),
+                    end = Offset(size.width * (1f - colorMix), size.height)
                 )
+            )
+            val glowCenter = Offset(size.width * (0.2f + 0.6f * colorMix), size.height * 0.42f)
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(Color.White.copy(alpha = 0.26f * (1f - blackWipe)), Color.Transparent),
+                    center = glowCenter,
+                    radius = size.maxDimension * 0.72f
+                ),
+                radius = size.maxDimension * 0.72f,
+                center = glowCenter
+            )
+            // Black closes in from the edges so the color blend stays visible in the center.
+            val closeInRadius = size.maxDimension * (1.05f - 0.94f * blackWipe)
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(Color.Transparent, Color.Black),
+                    center = Offset(size.width / 2f, size.height / 2f),
+                    radius = closeInRadius
+                )
+            )
+            val centerFade = ((blackWipe - 0.82f) / 0.18f).coerceIn(0f, 1f)
+            drawRect(Color.Black.copy(alpha = centerFade))
+        }
+
+        val logoScale = 0.58f + 0.42f * logoBuild + 0.08f * kotlin.math.sin(logoBuild * Math.PI).toFloat()
+        Box(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .offset(y = (-18).dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(modifier = Modifier.size(158.dp)) {
+                if (logoBuild > 0f) {
+                    drawArc(
+                        color = Color(0xFFB8A2FF).copy(alpha = logoBuild),
+                        startAngle = -90f,
+                        sweepAngle = 360f * logoBuild,
+                        useCenter = false,
+                        style = Stroke(width = 5.dp.toPx())
+                    )
+                }
             }
             Image(
                 painter = painterResource(id = R.mipmap.mp3_foreground),
-                contentDescription = "App Icon",
+                contentDescription = "BeatFetcher logo",
                 modifier = Modifier
-                    .size(96.dp)
+                    .size(112.dp)
                     .graphicsLayer {
-                        scaleX = scale.value
-                        scaleY = scale.value
+                        scaleX = logoScale
+                        scaleY = logoScale
+                        alpha = logoBuild
                     }
             )
         }
-        Spacer(modifier = Modifier.height(12.dp))
-        Text(text = "${(progress * 100).toInt()}%")
+
+        val notes = listOf(
+            Triple("♪", -96, -100),
+            Triple("♫", 92, -78),
+            Triple("♬", -112, 55),
+            Triple("♪", 105, 65),
+            Triple("♫", 0, -128)
+        )
+        notes.forEachIndexed { index, note ->
+            val start = 0.59f + index * 0.035f
+            val fall = ((t - start) / 0.19f).coerceIn(0f, 1f)
+            val startOffsetPx = with(density) { (-118).dp.toPx() }
+            Text(
+                text = note.first,
+                style = MaterialTheme.typography.headlineMedium,
+                color = if (index % 2 == 0) Color(0xFFB8A2FF) else Color(0xFF72DCE5),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .offset(x = note.second.dp, y = (note.third + 65).dp)
+                    .graphicsLayer {
+                        translationY = startOffsetPx * (1f - fall)
+                        rotationZ = -18f * (1f - fall)
+                        alpha = fall
+                    }
+            )
+        }
+
+        Text(
+            text = "BeatFetcher",
+            style = MaterialTheme.typography.headlineSmall.copy(
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 1.5.sp
+            ),
+            color = Color.White.copy(alpha = wordmarkReveal),
+            modifier = Modifier
+                .align(Alignment.Center)
+                .offset(y = 116.dp)
+                .graphicsLayer {
+                    scaleX = 0.9f + 0.1f * wordmarkReveal
+                    scaleY = 0.9f + 0.1f * wordmarkReveal
+                }
+        )
     }
 }
 
@@ -626,10 +707,16 @@ private fun SplashScreen(progress: Float) {
     @androidx.media3.common.util.UnstableApi
     @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
+        installSplashScreen()
         super.onCreate(savedInstanceState)
 
         // Handle initial launch intent (share/open-with)
         handleIntent(intent)
+        val launchSharedUrl = when (intent?.action) {
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)?.let(::extractYouTubeUrl)
+            Intent.ACTION_VIEW -> intent.dataString?.let(::extractYouTubeUrl)
+            else -> null
+        }
         
         setContent {
             val context = LocalContext.current
@@ -672,7 +759,6 @@ private fun SplashScreen(progress: Float) {
 
             MaterialTheme(colorScheme = scheme) {
                 var showSplash by remember { mutableStateOf(true) }
-                var progress by remember { mutableStateOf(0f) }
 
                 // If a URL is shared while the app is on the Player screen, force navigation to Fetcher.
                 LaunchedEffect(Unit) {
@@ -741,18 +827,11 @@ private fun SplashScreen(progress: Float) {
                 }
 
                 LaunchedEffect(Unit) {
-                    // Load persisted theme and last section
+                    // Load persisted appearance while the splash animation plays.
                     try {
                         val prefs = (context.applicationContext as android.content.Context).appDataStore.data.first()
                         isDarkVariant = prefs[booleanPreferencesKey("theme_dark")] ?: false
                     } catch (_: Exception) { }
-                    val steps = 20
-                    val intervalMs = 100L
-                    for (i in 0..steps) {
-                        progress = i / steps.toFloat()
-                        kotlinx.coroutines.delay(intervalMs)
-                    }
-                    showSplash = false
                 }
                 LaunchedEffect(showSplash) {
                     if (!showSplash) {
@@ -775,12 +854,7 @@ private fun SplashScreen(progress: Float) {
                 }
 
                 if (showSplash) {
-                    Surface(
-                        modifier = Modifier.fillMaxSize(),
-                        color = MaterialTheme.colorScheme.background
-                    ) {
-                        SplashScreen(progress = progress)
-                    }
+                    SplashScreen(onFinished = { showSplash = false })
                 } else {
                     BeatFetcherTwoModeHost(
                         mode = mode,
@@ -795,7 +869,7 @@ private fun SplashScreen(progress: Float) {
                             YouTubeToMP3Screen(
                                 onUrlEntered = { url -> handleUrlInput(url) },
                                 onFileSelected = { getContent.launch("*/*") },
-                                sharedUrl = extractYouTubeUrl(intent.getStringExtra(Intent.EXTRA_TEXT) ?: ""),
+                                sharedUrl = launchSharedUrl,
                                 _onRequestPermissions = { requestStoragePermissions() }
                             )
                         },
@@ -810,19 +884,15 @@ private fun SplashScreen(progress: Float) {
     
     override fun onResume() {
         super.onResume()
-        if (com.example.youtubetomp3.util.UpdateManager.shouldRetryAfterPermission) {
-            com.example.youtubetomp3.util.UpdateManager.shouldRetryAfterPermission = false
+        if (UpdateManager.shouldRetryAfterPermission) {
+            UpdateManager.shouldRetryAfterPermission = false
             if (isInternetAvailable()) {
                 lifecycleScope.launch {
-                    try {
-                        githubUpdateManager.checkAndInstallIfAvailable(
-                            this@MainActivity,
-                            GITHUB_OWNER,
-                            GITHUB_REPO
-                        )
-                    } catch (e: Exception) {
-                        Log.e("MainActivity", "Update retry failed", e)
-                    }
+                    githubUpdateManager.checkAndInstallIfAvailable(
+                        this@MainActivity,
+                        GITHUB_OWNER,
+                        GITHUB_REPO
+                    )
                 }
             }
         }
@@ -950,12 +1020,77 @@ private fun SplashScreen(progress: Float) {
         Log.w("MainActivity", "Permission denied and user selected 'Don't ask again'")
     }
 
-    override fun onDestroy() {
-        try {
-            mainViewModel.stopAudio()
-            mainViewModel.releasePlayer()
-        } catch (_: Exception) { }
-        super.onDestroy()
+}
+
+@Composable
+private fun MultiDownloadProgressCard(task: DownloadQueueCardState) {
+    val conversion = task.stage == "converting"
+    val fetching = task.stage == "fetching"
+    val stageLabel = when {
+        fetching -> "Fetching info"
+        conversion -> "Converting"
+        else -> "Downloading"
+    }
+    val stageProgress = when {
+        conversion -> ((task.progress - 0.60f) / 0.40f).coerceIn(0f, 1f)
+        fetching -> 0f
+        else -> (task.progress / 0.60f).coerceIn(0f, 1f)
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (!task.thumbnailUrl.isNullOrBlank()) {
+                AsyncImage(
+                    model = task.thumbnailUrl,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(54.dp).clip(RoundedCornerShape(8.dp))
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(54.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.secondaryContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.MusicNote, contentDescription = null, tint = MaterialTheme.colorScheme.onSecondaryContainer)
+                }
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(task.title, style = MaterialTheme.typography.titleSmall, maxLines = 1)
+                Text(stageLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(5.dp))
+                if (conversion) {
+                    // Decorative conversion timeline only; this card has no playback controls.
+                    LinearProgressIndicator(
+                        progress = { stageProgress },
+                        modifier = Modifier.fillMaxWidth().height(4.dp)
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("0:00", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        task.durationMs?.let {
+                            Text(formatTime(it), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                } else if (fetching) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(4.dp))
+                } else {
+                    LinearProgressIndicator(
+                        progress = { stageProgress },
+                        modifier = Modifier.fillMaxWidth().height(4.dp)
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -984,11 +1119,31 @@ fun YouTubeToMP3Screen(
     val isConverting = uiState.isLoading || uiState.progressIndeterminate ||
         (uiState.currentDownloadProgress > 0f && uiState.currentDownloadProgress < 0.999f)
 
-    // Check internet connectivity periodically
-    LaunchedEffect(Unit) {
-        while (true) {
-            isInternetAvailable = (context as? MainActivity)?.isInternetAvailable() ?: true
-            kotlinx.coroutines.delay(5000) // Check every 5 seconds
+    // Update only when the active network changes instead of waking every five seconds.
+    DisposableEffect(context) {
+        val connectivityManager = context.getSystemService(ConnectivityManager::class.java)
+        val activity = context as? MainActivity
+        fun refreshConnectionState() {
+            isInternetAvailable = activity?.isInternetAvailable() ?: true
+        }
+        val networkCallback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) = refreshConnectionState()
+            override fun onLost(network: android.net.Network) = refreshConnectionState()
+            override fun onCapabilitiesChanged(
+                network: android.net.Network,
+                networkCapabilities: NetworkCapabilities
+            ) = refreshConnectionState()
+        }
+        refreshConnectionState()
+        try {
+            connectivityManager.registerDefaultNetworkCallback(networkCallback)
+        } catch (e: Exception) {
+            Log.w("MainActivity", "Unable to observe network changes", e)
+        }
+        onDispose {
+            try {
+                connectivityManager.unregisterNetworkCallback(networkCallback)
+            } catch (_: Exception) { }
         }
     }
 
@@ -1132,20 +1287,33 @@ fun YouTubeToMP3Screen(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(bottom = 16.dp),
-            enabled = urlInput.text.isNotBlank() && !uiState.isLoading && isInternetAvailable
+            enabled = urlInput.text.isNotBlank() && isInternetAvailable
         ) {
-            if (uiState.isLoading) {
+            if (uiState.activeDownloads > 0) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(20.dp),
                     color = MaterialTheme.colorScheme.onPrimary
                 )
                 Spacer(modifier = Modifier.width(8.dp))
             }
-            Text(if (uiState.isLoading) "Converting..." else "Start Conversion")
+            Text("Add to Download Queue")
+        }
+
+        if (uiState.activeDownloads > 1) {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 224.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items(uiState.downloadQueueCards, key = { it.id }) { card ->
+                    MultiDownloadProgressCard(card)
+                }
+            }
         }
 
         // Progress Bar
-        if (uiState.isLoading && uiState.currentDownloadProgress > 0f) {
+        if (uiState.activeDownloads <= 1 && uiState.isLoading && uiState.currentDownloadProgress > 0f) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()

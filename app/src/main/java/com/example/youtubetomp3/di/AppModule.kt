@@ -112,9 +112,8 @@ object AppModule {
         httpClient: OkHttpClient,
         newPipeDownloader: OkHttpNewPipeDownloader
     ): NewPipeLinkProcessor {
-        // Ensure NewPipe is initialized with our OkHttp-backed downloader once
-        NewPipeLinkProcessor.ensureInitialized(newPipeDownloader)
-        return NewPipeLinkProcessor(context, httpClient)
+        // Defer NewPipe initialization until extraction runs on its I/O dispatcher.
+        return NewPipeLinkProcessor(context, httpClient, newPipeDownloader)
     }
     
     

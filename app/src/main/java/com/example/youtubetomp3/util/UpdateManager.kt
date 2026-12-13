@@ -1,16 +1,15 @@
 package com.example.youtubetomp3.util
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
-import android.content.ComponentName
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
+import android.app.AlertDialog
 import androidx.core.content.FileProvider
 import com.example.youtubetomp3.BuildConfig
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -32,8 +31,7 @@ class UpdateManager @Inject constructor(
     companion object {
         private const val TAG = "UpdateManager"
         private const val APK_MIME = "application/vnd.android.package-archive"
-        @Volatile
-        var shouldRetryAfterPermission: Boolean = false
+        @Volatile var shouldRetryAfterPermission: Boolean = false
     }
 
     suspend fun checkAndInstallIfAvailable(
@@ -42,161 +40,32 @@ class UpdateManager @Inject constructor(
         repo: String
     ) {
         try {
-            val apkFile = withContext(Dispatchers.IO) {
-                val latest = fetchLatestRelease(owner, repo) ?: return@withContext null
-                val latestTag = latest.tag
-                val currentTag = BuildConfig.VERSION_NAME
+            val latest = withContext(Dispatchers.IO) { fetchLatestRelease(owner, repo) } ?: return
+            if (!isNewer(latest.tag, BuildConfig.VERSION_NAME)) {
+                Log.d(TAG, "No update available: latest=${latest.tag} current=${BuildConfig.VERSION_NAME}")
+                return
+            }
+            val apkUrl = latest.apkUrl ?: return
 
-                if (!isNewer(latestTag, currentTag)) {
-                    Log.d(TAG, "No update available: latest=$latestTag current=$currentTag")
-                    return@withContext null
-                }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                !activity.packageManager.canRequestPackageInstalls()) {
+                withContext(Dispatchers.Main) { showInstallPermissionDialog(activity) }
+                return
+            }
 
-                val apkUrl = latest.apkUrl ?: run {
-                    Log.w(TAG, "No APK asset found in latest release")
-                    return@withContext null
-                }
-                
-                // Check install permission (Android 8.0+ / API 26+)
-                // Since app supports Android 10+, this check will always run
-                val canInstall = activity.packageManager.canRequestPackageInstalls()
-                if (!canInstall) {
-                    withContext(Dispatchers.Main) {
-                        showInstallPermissionDialog(activity)
-                    }
-                    return@withContext null
-                }
-
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(context, "Update ${latestTag} found. Downloading...", Toast.LENGTH_SHORT).show()
-                }
-
-                val f = downloadApk(apkUrl)
-                if (f == null) {
-                    Log.w(TAG, "Download failed")
-                }
-                f
-            } ?: return
+            val apkFile = withContext(Dispatchers.IO) { downloadApk(apkUrl) } ?: return
 
             withContext(Dispatchers.Main) {
-                Toast.makeText(context, "Launching installer...", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Update ${latest.tag} downloaded. Starting installer…", Toast.LENGTH_SHORT).show()
                 installApk(activity, apkFile)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Update check/install failed", e)
         }
     }
-    
-    /**
-     * Show dialog to request install permission and open settings
-     * Works for Android 8.0+ (API 26+), which includes Android 10+
-     */
-    private fun showInstallPermissionDialog(activity: Activity) {
-        AlertDialog.Builder(activity)
-            .setTitle("Enable Install Permission")
-            .setMessage("To install updates, please allow 'Install unknown apps' permission for BeatFetcher in your device settings.")
-            .setPositiveButton("Open Settings") { _, _ ->
-                try {
-                    shouldRetryAfterPermission = true
-                    val pm = activity.packageManager
-
-                    val oppoManageExternalSources = Intent().apply {
-                        component = ComponentName(
-                            "com.android.settings",
-                            "com.android.settings.Settings\$ManageAppExternalSourcesActivity"
-                        )
-                        data = Uri.parse("package:${activity.packageName}")
-                    }
-
-                    val perApp = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
-                        data = Uri.parse("package:${activity.packageName}")
-                    }
-                    val globalList = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
-                    val security = Intent(Settings.ACTION_SECURITY_SETTINGS)
-                    val appInfo = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                        data = Uri.parse("package:${activity.packageName}")
-                    }
-                    val main = Intent(Settings.ACTION_SETTINGS)
-
-                    fun tryStart(intent: Intent): Boolean {
-                        return try {
-                            activity.startActivity(intent)
-                            true
-                        } catch (_: Exception) {
-                            false
-                        }
-                    }
-
-                    if (tryStart(oppoManageExternalSources)) return@setPositiveButton
-                    if (tryStart(perApp)) return@setPositiveButton
-                    if (tryStart(globalList)) return@setPositiveButton
-                    if (tryStart(security)) return@setPositiveButton
-                    if (tryStart(appInfo)) {
-                        Toast.makeText(
-                            activity,
-                            "Open 'Install unknown apps' and enable it for BeatFetcher",
-                            Toast.LENGTH_LONG
-                        ).show()
-                        return@setPositiveButton
-                    }
-                    tryStart(main)
-                } catch (e: ActivityNotFoundException) {
-                    Log.w(TAG, "Unknown app sources settings unavailable, trying fallback", e)
-                    openAppInfoSettings(activity)
-                } catch (e: Exception) {
-                    Log.e(TAG, "Failed to open install permission settings", e)
-                    Toast.makeText(
-                        activity,
-                        "Please enable 'Install unknown apps' for BeatFetcher in Settings > Apps > BeatFetcher > Install unknown apps",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .setCancelable(true)
-            .show()
-    }
-    
-    /**
-     * Fallback: Open app info settings where user can find install permission
-     */
-    private fun openAppInfoSettings(activity: Activity) {
-        try {
-            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                data = Uri.parse("package:${activity.packageName}")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            if (intent.resolveActivity(activity.packageManager) != null) {
-                activity.startActivity(intent)
-                Toast.makeText(
-                    activity,
-                    "Please enable 'Install unknown apps' in the app settings",
-                    Toast.LENGTH_LONG
-                ).show()
-            } else {
-                // Last resort: open main settings
-                val mainSettingsIntent = Intent(Settings.ACTION_SETTINGS).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                activity.startActivity(mainSettingsIntent)
-                Toast.makeText(
-                    activity,
-                    "Please go to Apps > BeatFetcher > Install unknown apps and enable it",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to open app info settings", e)
-            Toast.makeText(
-                activity,
-                "Please manually enable 'Install unknown apps' for BeatFetcher in Settings",
-                Toast.LENGTH_LONG
-            ).show()
-        }
-    }
 
     private fun isNewer(latest: String, current: String): Boolean {
-        // Compare MAJOR.MINOR.PATCH numerically; differing prefixes (e.g., v) are ignored
+        // Try semantic compare vMAJOR.MINOR.PATCH, fallback to string compare
         fun parse(v: String): List<Int> = v.trim().trimStart('v', 'V')
             .split('.')
             .mapNotNull { it.toIntOrNull() }
@@ -207,30 +76,30 @@ class UpdateManager @Inject constructor(
             val ci = c.getOrElse(i) { 0 }
             if (li != ci) return li > ci
         }
-        // Equal numerically -> not newer
-        return false
+        // If equal numerically but strings differ, fallback to inequality check
+        return latest != current
     }
 
     private data class Release(val tag: String, val htmlUrl: String, val apkUrl: String?)
+    private data class ApkAsset(val name: String, val contentType: String, val browserUrl: String)
 
     private fun fetchLatestRelease(owner: String, repo: String): Release? {
         val url = "https://api.github.com/repos/$owner/$repo/releases/latest"
         val req = Request.Builder()
             .url(url)
             .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
             .header("User-Agent", "BeatFetcher/${BuildConfig.VERSION_NAME}")
             .build()
         okHttpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
-                Log.w(TAG, "GitHub latest release failed: ${'$'}{resp.code}")
+                Log.w(TAG, "GitHub latest release failed: ${resp.code}")
                 return null
             }
             val bodyStr = resp.body?.string() ?: return null
             val json = JSONObject(bodyStr)
             val tag = json.optString("tag_name")
             val htmlUrl = json.optString("html_url")
-            var apkUrl: String? = null
+            val apkAssets = mutableListOf<ApkAsset>()
             val assets = json.optJSONArray("assets")
             if (assets != null) {
                 for (i in 0 until assets.length()) {
@@ -238,15 +107,37 @@ class UpdateManager @Inject constructor(
                     val name = a.optString("name")
                     val contentType = a.optString("content_type")
                     val browserUrl = a.optString("browser_download_url")
-                    Log.d(TAG, "Release asset: name=$name, contentType=$contentType")
                     if (name.endsWith(".apk", ignoreCase = true) || contentType.contains("android.package-archive")) {
-                        apkUrl = browserUrl
-                        break
+                        apkAssets.add(ApkAsset(name, contentType, browserUrl))
                     }
                 }
             }
-            return Release(tag = tag, htmlUrl = htmlUrl, apkUrl = apkUrl)
+            return Release(tag = tag, htmlUrl = htmlUrl, apkUrl = pickBestApkForDevice(apkAssets))
         }
+    }
+
+    private fun pickBestApkForDevice(assets: List<ApkAsset>): String? {
+        if (assets.isEmpty()) return null
+        val supportedAbis = Build.SUPPORTED_ABIS.map { it.lowercase() }
+        fun score(asset: ApkAsset): Int {
+            val name = asset.name.lowercase()
+            var value = 0
+            if ("universal" in name) value += 1000
+            if ("release" in name) value += 200
+            if ("debug" in name) value -= 300
+            if ("unsigned" in name) value -= 150
+            if ("arm64-v8a" in name && supportedAbis.any { "arm64-v8a" in it }) value += 900
+            if ("armeabi-v7a" in name && supportedAbis.any { "armeabi-v7a" in it }) value += 800
+            if ("x86_64" in name && supportedAbis.any { "x86_64" in it }) value += 700
+            if ("x86" in name && supportedAbis.any { it == "x86" || it.startsWith("x86_") }) value += 650
+            if ("x86" in name && supportedAbis.none { it.startsWith("x86") }) value -= 500
+            if ("arm64-v8a" in name && supportedAbis.none { "arm64-v8a" in it }) value -= 500
+            if ("armeabi-v7a" in name && supportedAbis.none { "armeabi-v7a" in it }) value -= 500
+            return value - name.length / 10
+        }
+        val best = assets.maxByOrNull(::score)
+        if (best != null) Log.d(TAG, "Selected update APK ${best.name} for ABIs ${supportedAbis.joinToString()}")
+        return best?.browserUrl
     }
 
     private fun downloadApk(apkUrl: String): File? {
@@ -256,7 +147,7 @@ class UpdateManager @Inject constructor(
             .build()
         okHttpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
-                Log.w(TAG, "APK download failed: ${'$'}{resp.code}")
+                Log.w(TAG, "APK download failed: ${resp.code}")
                 return null
             }
             val dir = File(context.cacheDir, "apks").apply { mkdirs() }
@@ -277,74 +168,70 @@ class UpdateManager @Inject constructor(
     }
 
     private fun installApk(activity: Activity, file: File) {
-        // Double-check permission before installation (Android 8.0+ / API 26+)
-        // Since app supports Android 10+, this check will always run
-        val canInstall = activity.packageManager.canRequestPackageInstalls()
-        if (!canInstall) {
-            Log.w(TAG, "Install permission not granted, showing dialog")
-            showInstallPermissionDialog(activity)
-            return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val canInstall = activity.packageManager.canRequestPackageInstalls()
+            if (!canInstall) {
+                showInstallPermissionDialog(activity)
+                return
+            }
         }
 
         val authority = activity.packageName + ".fileProvider"
-        val contentUri = try {
-            FileProvider.getUriForFile(activity, authority, file)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to create FileProvider URI", e)
-            Toast.makeText(activity, "Failed to prepare update file", Toast.LENGTH_LONG).show()
+        val contentUri = try { FileProvider.getUriForFile(activity, authority, file) } catch (e: Exception) {
+            Log.e(TAG, "Failed to prepare update APK", e)
+            Toast.makeText(activity, "Failed to prepare update", Toast.LENGTH_LONG).show()
             return
         }
-
-        // Prefer ACTION_INSTALL_PACKAGE (more explicit) and fall back to ACTION_VIEW.
         val install = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
             data = contentUri
             putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
             putExtra(Intent.EXTRA_RETURN_RESULT, false)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-
-        // Some OEMs still rely on VIEW + MIME.
         val viewFallback = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(contentUri, APK_MIME)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        
         try {
-            // Verify that an app can handle this intent
-            val pm = activity.packageManager
-            val toLaunch = when {
-                install.resolveActivity(pm) != null -> install
-                viewFallback.resolveActivity(pm) != null -> viewFallback
+            val packageManager = activity.packageManager
+            val chosenIntent = when {
+                install.resolveActivity(packageManager) != null -> install
+                viewFallback.resolveActivity(packageManager) != null -> viewFallback
                 else -> null
             }
-            if (toLaunch != null) {
-                activity.startActivity(toLaunch)
-                Log.d(TAG, "Install intent started successfully")
+            if (chosenIntent == null) {
+                Toast.makeText(activity, "No package installer found", Toast.LENGTH_LONG).show()
             } else {
-                Log.e(TAG, "No app found to handle installation")
-                Toast.makeText(
-                    activity,
-                    "No app found to install the update. Please install manually from Downloads.",
-                    Toast.LENGTH_LONG
-                ).show()
+                activity.startActivity(chosenIntent)
             }
-        } catch (e: SecurityException) {
-            Log.e(TAG, "Security exception during installation - permission may have been revoked", e)
-            showInstallPermissionDialog(activity)
-        } catch (e: ActivityNotFoundException) {
-            Log.e(TAG, "No activity found to handle installation", e)
-            Toast.makeText(
-                activity,
-                "Cannot open installer. Please install the update manually from: ${file.absolutePath}",
-                Toast.LENGTH_LONG
-            ).show()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start installer", e)
-            Toast.makeText(
-                activity,
-                "Failed to install update: ${e.message}. Please try installing manually.",
-                Toast.LENGTH_LONG
-            ).show()
+            Toast.makeText(activity, "Failed to open package installer: ${e.message}", Toast.LENGTH_LONG).show()
         }
+    }
+
+    private fun showInstallPermissionDialog(activity: Activity) {
+        AlertDialog.Builder(activity)
+            .setTitle("Allow BeatFetcher to install updates")
+            .setMessage("Android requires permission for BeatFetcher to install its downloaded updates. Allow this once in Settings to continue.")
+            .setPositiveButton("Open Settings") { _, _ ->
+                val settingsIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                    data = Uri.parse("package:${activity.packageName}")
+                }
+                shouldRetryAfterPermission = true
+                try {
+                    activity.startActivity(settingsIntent)
+                } catch (e: ActivityNotFoundException) {
+                    shouldRetryAfterPermission = false
+                    Log.w(TAG, "Per-app install settings unavailable", e)
+                    try {
+                        activity.startActivity(Intent(Settings.ACTION_SETTINGS))
+                    } catch (fallback: Exception) {
+                        Log.e(TAG, "Unable to open app install settings", fallback)
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 }

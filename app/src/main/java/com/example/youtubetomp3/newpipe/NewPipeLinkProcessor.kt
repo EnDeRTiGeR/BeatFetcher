@@ -32,7 +32,8 @@ import javax.inject.Singleton
 @Singleton
 class NewPipeLinkProcessor @Inject constructor(
     private val context: Context,
-    private val okHttpClient: OkHttpClient
+    private val okHttpClient: OkHttpClient,
+    private val newPipeDownloader: OkHttpNewPipeDownloader
 ) {
     companion object {
         private const val TAG = "NewPipeLink"
@@ -61,6 +62,7 @@ class NewPipeLinkProcessor @Inject constructor(
      * Normalize and validate a YouTube video URL using LinkHandler.
      */
     fun normalizeVideoUrl(originalUrl: String): LinkHandler {
+        ensureInitialized(newPipeDownloader)
         val factory = YoutubeStreamLinkHandlerFactory.getInstance()
         return factory.fromUrl(originalUrl)
     }
@@ -70,6 +72,7 @@ class NewPipeLinkProcessor @Inject constructor(
      */
     @Throws(ExtractionException::class)
     suspend fun fetchStreamInfo(videoUrlOrId: String): StreamInfo = withContext(Dispatchers.IO) {
+        ensureInitialized(newPipeDownloader)
         // StreamInfo.getInfo will handle either URL or ID with the service
         StreamInfo.getInfo(ServiceList.YouTube, videoUrlOrId)
     }
@@ -106,7 +109,7 @@ class NewPipeLinkProcessor @Inject constructor(
 
                 okHttpClient.newCall(request).execute().use { resp ->
                     if (!resp.isSuccessful) {
-                        Log.e(TAG, "HTTP ${'$'}{resp.code} when downloading audio")
+                        Log.e(TAG, "HTTP ${resp.code} when downloading audio")
                         return@withContext null
                     }
                     val body = resp.body ?: return@withContext null

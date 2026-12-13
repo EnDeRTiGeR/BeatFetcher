@@ -29,11 +29,16 @@ import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.getValue
@@ -44,6 +49,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import android.graphics.BitmapFactory
+import android.graphics.Bitmap
+import android.graphics.Canvas as AndroidCanvas
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.youtubetomp3.data.DownloadItem
@@ -80,6 +87,13 @@ import androidx.compose.animation.core.infiniteRepeatable
 import android.media.audiofx.Visualizer
 import android.os.Handler
 import android.os.Looper
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.runtime.key
+import androidx.compose.ui.unit.IntOffset
+import kotlin.random.Random
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.material.icons.rounded.MusicNote
 import kotlin.math.abs
 import kotlin.math.sqrt
 import kotlin.math.sin
@@ -92,22 +106,60 @@ fun MediaPlayerScreen(
     val context = LocalContext.current
     val showExtraArtwork = false
     var showNowPlaying by rememberSaveable { mutableStateOf(false) }
-    var dragY by remember { mutableStateOf(0f) }
+    var showMiniDrawer by rememberSaveable { mutableStateOf(true) }
+    var dragY by remember { mutableFloatStateOf(0f) }
+    var drawerDragY by remember { mutableFloatStateOf(0f) }
     var lastAutoShownPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var actionsOpenKey by remember { mutableIntStateOf(0) }
 
     var actionsSheetOpen by rememberSaveable { mutableStateOf(false) }
     var actionsSong by remember { mutableStateOf<LibrarySong?>(null) }
     var actionsDownload by remember { mutableStateOf<DownloadItem?>(null) }
     var moodDialogOpen by rememberSaveable { mutableStateOf(false) }
     var moodText by rememberSaveable { mutableStateOf("") }
+    var queueSheetOpen by rememberSaveable { mutableStateOf(false) }
+    var savePlaylistDialog by rememberSaveable { mutableStateOf(false) }
+    var saveShuffleOrder by rememberSaveable { mutableStateOf(false) }
+    var newPlaylistName by rememberSaveable { mutableStateOf("") }
 
     @OptIn(ExperimentalMaterial3Api::class)
     val actionsSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    @OptIn(ExperimentalMaterial3Api::class)
+    val queueSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     val deleteLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         viewModel.onDeletePermissionResult(result.resultCode == Activity.RESULT_OK)
+    }
+
+    if (savePlaylistDialog) {
+        AlertDialog(
+            onDismissRequest = { savePlaylistDialog = false },
+            title = { Text(if (saveShuffleOrder) "Save shuffled order" else "Save playback order") },
+            text = {
+                OutlinedTextField(
+                    value = newPlaylistName,
+                    onValueChange = { newPlaylistName = it.take(48) },
+                    singleLine = true,
+                    label = { Text("Playlist name") }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val saved = if (saveShuffleOrder) {
+                        viewModel.saveShuffledPlaybackAsPlaylist(newPlaylistName)
+                    } else {
+                        viewModel.saveCurrentQueueAsPlaylist(newPlaylistName)
+                    }
+                    if (saved) {
+                        newPlaylistName = ""
+                        savePlaylistDialog = false
+                    }
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { savePlaylistDialog = false }) { Text("Cancel") } }
+        )
     }
 
     LaunchedEffect(Unit) {
@@ -179,6 +231,7 @@ fun MediaPlayerScreen(
         // Search + Sort controls
         var query by remember { mutableStateOf("") }
         var sortByTitle by remember { mutableStateOf(true) }
+        var selectedSection by rememberSaveable { mutableStateOf("Music") }
         OutlinedTextField(
             value = query,
             onValueChange = { query = it },
@@ -205,6 +258,21 @@ fun MediaPlayerScreen(
                 onClick = { sortByTitle = false },
                 label = { Text("Sort: Artist") }
             )
+            AssistChip(
+                onClick = { queueSheetOpen = true },
+                label = { Text("Queue") },
+                leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null) }
+            )
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 8.dp)) {
+            listOf("Music", "Other Audio", "Playlists").forEach { section ->
+                FilterChip(
+                    selected = selectedSection == section,
+                    onClick = { selectedSection = section },
+                    label = { Text(section) }
+                )
+            }
         }
 
         when {
@@ -218,17 +286,43 @@ fun MediaPlayerScreen(
                     Text("Failed to load library: ${uiState.libraryError}")
                 }
             }
-            uiState.librarySongs.isEmpty() -> {
+            selectedSection == "Playlists" -> {
+                if (uiState.savedPlaylists.isEmpty()) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("No saved playlists yet. Save the current playback order from Queue.")
+                    }
+                } else {
+                    LazyColumn(modifier = Modifier.weight(1f)) {
+                        items(uiState.savedPlaylists, key = { it.name }) { playlist ->
+                            Card(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(playlist.name, style = MaterialTheme.typography.titleSmall)
+                                        Text("${playlist.songs.size} tracks · saved in playback order", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    TextButton(onClick = { viewModel.playSavedPlaylist(playlist) }) { Text("Play") }
+                                    TextButton(onClick = { viewModel.deleteSavedPlaylist(playlist.name) }) { Text("Delete") }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (if (selectedSection == "Other Audio") uiState.otherAudioSongs else uiState.librarySongs).isEmpty() -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("No audio found on device")
+                    Text(if (selectedSection == "Other Audio") "No audio is separated here" else "No music found on device")
                 }
             }
             else -> {
                 val scope = rememberCoroutineScope()
                 val listState = rememberLazyListState()
 
-                val filteredSorted = remember(uiState.librarySongs, query, sortByTitle) {
-                    val base = uiState.librarySongs.filter { s ->
+                val sourceSongs = if (selectedSection == "Other Audio") uiState.otherAudioSongs else uiState.librarySongs
+                val filteredSorted = remember(sourceSongs, query, sortByTitle) {
+                    val base = sourceSongs.filter { s ->
                         val q = query.trim()
                         if (q.isEmpty()) true else {
                             s.title.contains(q, ignoreCase = true) || (s.artist?.contains(q, ignoreCase = true) == true)
@@ -297,6 +391,7 @@ fun MediaPlayerScreen(
                                     onOpenActions = {
                                         actionsSong = song
                                         actionsDownload = matchingDownload
+                                        actionsOpenKey += 1
                                         actionsSheetOpen = true
                                     },
                                     onPlay = { viewModel.playAudio(song.uri) },
@@ -344,7 +439,13 @@ fun MediaPlayerScreen(
             val path = uiState.currentlyPlayingPath
             if (path != null && path != lastAutoShownPath) {
                 lastAutoShownPath = path
+                showMiniDrawer = true
                 showNowPlaying = true
+            }
+            if (path == null) {
+                showNowPlaying = false
+                showMiniDrawer = false
+                lastAutoShownPath = null
             }
         }
 
@@ -396,8 +497,10 @@ fun MediaPlayerScreen(
                         .pointerInput(Unit) {
                             detectVerticalDragGestures(
                                 onDragEnd = {
+                                    // Stage 1: collapse Now Playing → bottom Media Player Drawer
                                     if (dragY > 200f) {
                                         showNowPlaying = false
+                                        showMiniDrawer = true
                                     }
                                     dragY = 0f
                                 },
@@ -415,16 +518,16 @@ fun MediaPlayerScreen(
                         )
                     }
                     Spacer(Modifier.height(28.dp))
+                    val libMatch = uiState.librarySongs.find { it.uri == uiState.currentlyPlayingPath }
+                    val dlMatch = uiState.downloads.find { it.filePath == uiState.currentlyPlayingPath }
 
                     BeatReactiveOrb(
                         artworkData = uiState.artworkData,
+                        fallbackArtworkUrl = dlMatch?.thumbnailUrl,
                         isPlaying = uiState.isPlaying,
                         audioSessionId = uiState.audioSessionId
                     )
                     Spacer(Modifier.height(8.dp))
-
-                    val libMatch = uiState.librarySongs.find { it.uri == uiState.currentlyPlayingPath }
-                    val dlMatch = uiState.downloads.find { it.filePath == uiState.currentlyPlayingPath }
                     Spacer(Modifier.weight(1f))
                     NowPlayingControls(
                         title = libMatch?.title ?: dlMatch?.title ?: "Playing",
@@ -463,8 +566,8 @@ fun MediaPlayerScreen(
             }
         }
 
-        // Mini player bar at bottom when Now Playing is closed
-        if (uiState.currentlyPlayingPath != null && !showNowPlaying) {
+        // Mini player drawer when Now Playing is collapsed (Stage 1 result)
+        if (uiState.currentlyPlayingPath != null && !showNowPlaying && showMiniDrawer) {
             val libMatch = uiState.librarySongs.find { it.uri == uiState.currentlyPlayingPath }
             val dlMatch = uiState.downloads.find { it.filePath == uiState.currentlyPlayingPath }
             val title = libMatch?.title ?: dlMatch?.title ?: "Playing"
@@ -477,6 +580,22 @@ fun MediaPlayerScreen(
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .padding(12.dp)
+                        .graphicsLayer { translationY = drawerDragY }
+                        .pointerInput(Unit) {
+                            detectVerticalDragGestures(
+                                onDragEnd = {
+                                    // Stage 2: swipe down on drawer → fade out + stop + clear session
+                                    if (drawerDragY > 120f) {
+                                        showMiniDrawer = false
+                                        viewModel.fadeOutAndStopPlayback()
+                                    }
+                                    drawerDragY = 0f
+                                },
+                                onVerticalDrag = { _, dy ->
+                                    drawerDragY = (drawerDragY + dy).coerceAtLeast(0f)
+                                }
+                            )
+                        }
                         .clickable { showNowPlaying = true },
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
                 ) {
@@ -519,6 +638,7 @@ fun MediaPlayerScreen(
         }
 
         if (actionsSheetOpen && actionsSong != null) {
+            key(actionsOpenKey) {
             val song = actionsSong!!
             val isCurrent = uiState.currentlyPlayingPath == song.uri
             val isPlayingThis = uiState.isPlaying && isCurrent
@@ -534,10 +654,10 @@ fun MediaPlayerScreen(
                 }
             }
 
-            var appearCount by rememberSaveable(song.uri) { mutableStateOf(0) }
-            LaunchedEffect(actionsSheetOpen, song.uri, isPlayingThis, dl?.id) {
+            var appearCount by remember { mutableIntStateOf(0) }
+            LaunchedEffect(Unit) {
                 appearCount = 0
-                val total = 6
+                val total = 7
                 for (i in 1..total) {
                     appearCount = i
                     delay(60)
@@ -546,8 +666,12 @@ fun MediaPlayerScreen(
 
             @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
             ModalBottomSheet(
-                onDismissRequest = { actionsSheetOpen = false },
-                sheetState = actionsSheetState
+                onDismissRequest = {
+                    actionsSheetOpen = false
+                    actionsSong = null
+                    actionsDownload = null
+                },
+                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
             ) {
                 Column(
                     modifier = Modifier
@@ -590,14 +714,21 @@ fun MediaPlayerScreen(
                             viewModel.stopAudio()
                         }
                         idx += 1
-                        bubble(idx, "Play Next") {
-                            actionsSheetOpen = false
-                            viewModel.playNextFor(song.uri)
+                        if (!song.isOtherAudio) {
+                            bubble(idx, "Play Next") {
+                                actionsSheetOpen = false
+                                viewModel.playNextFor(song.uri)
+                            }
+                            idx += 1
+                            bubble(idx, "Add to Queue") {
+                                actionsSheetOpen = false
+                                viewModel.addToQueue(song.uri)
+                            }
+                            idx += 1
                         }
-                        idx += 1
-                        bubble(idx, "Add to Queue") {
+                        bubble(idx, if (song.isOtherAudio) "Move to Music" else "Move to Other Audio") {
                             actionsSheetOpen = false
-                            viewModel.addToQueue(song.uri)
+                            viewModel.setSongAsOtherAudio(song.uri, !song.isOtherAudio)
                         }
                         idx += 1
                         bubble(idx, "Set Mood") {
@@ -616,6 +747,107 @@ fun MediaPlayerScreen(
                     }
 
                     Spacer(Modifier.height(12.dp))
+                }
+            }
+            } // key(actionsOpenKey)
+        }
+
+        if (queueSheetOpen) {
+            val queuePaths = viewModel.getUserQueueDisplay()
+            val currentPath = uiState.currentlyPlayingPath
+            @OptIn(ExperimentalMaterial3Api::class)
+            ModalBottomSheet(
+                onDismissRequest = { queueSheetOpen = false },
+                sheetState = queueSheetState
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    Text("User Queue", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "Auto Queue after user queue ends",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = uiState.autoQueueEnabled,
+                            onCheckedChange = { viewModel.setAutoQueueEnabled(it) }
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = {
+                            queueSheetOpen = false
+                            saveShuffleOrder = false
+                            newPlaylistName = ""
+                            savePlaylistDialog = true
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Save current playback order as playlist") }
+                    Spacer(Modifier.height(10.dp))
+                    if (uiState.shuffleEnabled) {
+                        OutlinedButton(
+                            onClick = {
+                                queueSheetOpen = false
+                                saveShuffleOrder = true
+                                newPlaylistName = ""
+                                savePlaylistDialog = true
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Save shuffled order as playlist") }
+                        Spacer(Modifier.height(10.dp))
+                    }
+                    if (queuePaths.isEmpty()) {
+                        Text(
+                            "Queue is empty. Use song options → Add to Queue / Play Next.",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        LazyColumn(modifier = Modifier.fillMaxWidth()) {
+                            items(queuePaths.size) { idx ->
+                                val path = queuePaths[idx]
+                                val lib = uiState.librarySongs.find { it.uri == path }
+                                val dl = uiState.downloads.find { it.filePath == path }
+                                val title = lib?.title
+                                    ?: dl?.title
+                                    ?: (try { android.net.Uri.parse(path).lastPathSegment } catch (_: Exception) { null })
+                                    ?: "Audio"
+                                val isCurrent = path == currentPath
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            viewModel.playQueuedItem(path)
+                                            queueSheetOpen = false
+                                        }
+                                        .padding(vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        if (isCurrent) Icons.Default.PlayArrow else Icons.Default.MusicNote,
+                                        contentDescription = null,
+                                        tint = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = title,
+                                        color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1
+                                    )
+                                }
+                                HorizontalDivider()
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
                 }
             }
         }
@@ -803,7 +1035,7 @@ private fun NowPlayingControls(
 
             // Progress slider with time labels
             var isSliding by remember { mutableStateOf(false) }
-            var sliderPos by remember { mutableStateOf(0f) }
+            var sliderPos by remember { mutableFloatStateOf(0f) }
             LaunchedEffect(positionMs, durationMs, isSliding) {
                 if (!isSliding && durationMs > 0L) {
                     sliderPos = (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
@@ -962,6 +1194,7 @@ private fun RotatingDisk(
 @Composable
 private fun BeatReactiveOrb(
     artworkData: ByteArray?,
+    fallbackArtworkUrl: String?,
     isPlaying: Boolean,
     audioSessionId: Int,
     sizeDp: androidx.compose.ui.unit.Dp = 240.dp
@@ -998,9 +1231,18 @@ private fun BeatReactiveOrb(
         (synth * (1f - w) + reactive * w)
     } else synth
 
-    val artBitmap = remember(artworkData) {
-        artworkData?.let { data ->
-            try { BitmapFactory.decodeByteArray(data, 0, data.size)?.asImageBitmap() } catch (_: Exception) { null }
+    // Center uses a premium music logo; artwork args kept for call-site compatibility.
+    @Suppress("UNUSED_PARAMETER")
+    val _artworkKeep = artworkData to fallbackArtworkUrl
+    val contentRotation = remember { Animatable(0f) }
+    LaunchedEffect(isPlaying) {
+        if (isPlaying) {
+            while (true) {
+                contentRotation.animateTo(
+                    contentRotation.value + 360f,
+                    animationSpec = tween(durationMillis = 9000, easing = LinearEasing)
+                )
+            }
         }
     }
 
@@ -1071,7 +1313,7 @@ private fun BeatReactiveOrb(
             )
         }
 
-        // Center “logo” circle (artwork if available, otherwise app icon) + smaller border ring
+        // Premium centered music logo (replaces artwork/app-icon disc)
         val centerSize = sizeDp * 0.46f
         val borderSize = sizeDp * 0.52f
 
@@ -1081,11 +1323,9 @@ private fun BeatReactiveOrb(
                 .clip(CircleShape)
                 .background(Color.Transparent)
                 .drawBehind {
-                    // Always show a thin border ring; make it slightly stronger when no artwork.
-                    val alpha = if (artBitmap == null) 0.38f else 0.22f
                     val stroke = size.minDimension * 0.035f
                     drawCircle(
-                        color = primary.copy(alpha = alpha),
+                        color = primary.copy(alpha = 0.42f),
                         style = androidx.compose.ui.graphics.drawscope.Stroke(width = stroke)
                     )
                 }
@@ -1094,24 +1334,127 @@ private fun BeatReactiveOrb(
         Box(
             modifier = Modifier
                 .size(centerSize)
+                .graphicsLayer { rotationZ = contentRotation.value % 360f }
                 .clip(CircleShape)
-                .background(surfaceVariant.copy(alpha = 0.55f)),
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(
+                            primary.copy(alpha = 0.55f),
+                            surfaceVariant.copy(alpha = 0.92f),
+                            bg.copy(alpha = 0.85f)
+                        )
+                    )
+                ),
             contentAlignment = Alignment.Center
         ) {
-            if (artBitmap != null) {
-                Image(
-                    bitmap = artBitmap,
+            // Soft inner disc
+            Box(
+                modifier = Modifier
+                    .fillMaxSize(0.78f)
+                    .clip(CircleShape)
+                    .background(
+                        Brush.radialGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = 0.18f),
+                                primary.copy(alpha = 0.28f),
+                                Color.Transparent
+                            )
+                        )
+                    )
+            )
+            Icon(
+                imageVector = Icons.Rounded.MusicNote,
+                contentDescription = null,
+                tint = onSurface.copy(alpha = 0.92f),
+                modifier = Modifier.size(centerSize * 0.42f)
+            )
+        }
+
+        // Falling musical notes — spawn only while playing; existing notes finish falling on pause
+        FallingMusicNotes(
+            isPlaying = isPlaying,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(sizeDp)
+        )
+    }
+}
+
+private data class FallingNote(
+    val id: Long,
+    val startXFrac: Float,
+    val sizeDp: Float,
+    val rotation: Float,
+    val durationMs: Int,
+    val drift: Float,
+    val alpha: Float
+)
+
+@Composable
+private fun FallingMusicNotes(
+    isPlaying: Boolean,
+    modifier: Modifier = Modifier
+) {
+    var notes by remember { mutableStateOf<List<FallingNote>>(emptyList()) }
+    var nextId by remember { mutableLongStateOf(0L) }
+
+    // Spawn gently while playing; stop spawning immediately on pause/stop
+    LaunchedEffect(isPlaying) {
+        if (!isPlaying) return@LaunchedEffect
+        while (true) {
+            delay(Random.nextLong(420L, 780L))
+            if (!isPlaying) break
+            // Keep the field uncluttered
+            if (notes.size >= 7) continue
+            nextId += 1
+            notes = notes + FallingNote(
+                id = nextId,
+                startXFrac = Random.nextFloat(),
+                sizeDp = Random.nextFloat() * 10f + 22f,
+                rotation = Random.nextFloat() * 50f - 25f,
+                durationMs = Random.nextInt(2800, 4200),
+                drift = Random.nextFloat() * 48f - 24f,
+                alpha = Random.nextFloat() * 0.25f + 0.45f
+            )
+        }
+    }
+
+    BoxWithConstraints(modifier = modifier) {
+        val heightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+        val widthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+        val density = androidx.compose.ui.platform.LocalDensity.current
+
+        notes.forEach { note ->
+            key(note.id) {
+                val progress = remember { Animatable(0f) }
+                LaunchedEffect(note.id) {
+                    progress.animateTo(
+                        1f,
+                        animationSpec = tween(
+                            durationMillis = note.durationMs,
+                            easing = LinearEasing
+                        )
+                    )
+                    notes = notes.filter { it.id != note.id }
+                }
+                val y = -40f + (heightPx + 80f) * progress.value
+                val x = note.startXFrac * widthPx + note.drift * progress.value
+                val rot = note.rotation + progress.value * (note.drift * 0.35f)
+                Icon(
+                    imageVector = Icons.Rounded.MusicNote,
                     contentDescription = null,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop
-                )
-            } else {
-                // App logo fallback
-                Image(
-                    painter = painterResource(id = R.mipmap.mp3_foreground),
-                    contentDescription = null,
-                    modifier = Modifier.fillMaxSize().padding(18.dp),
-                    contentScale = ContentScale.Fit
+                    tint = MaterialTheme.colorScheme.primary.copy(alpha = note.alpha * (1f - progress.value * 0.35f)),
+                    modifier = Modifier
+                        .offset {
+                            IntOffset(x.toInt(), y.toInt())
+                        }
+                        .size(with(density) { note.sizeDp.dp })
+                        .graphicsLayer {
+                            rotationZ = rot
+                            // Slight scale for a thicker/heavier feel
+                            scaleX = 1.15f
+                            scaleY = 1.15f
+                        }
                 )
             }
         }
@@ -1123,7 +1466,7 @@ private fun rememberVisualizerBeatLevel(
     enabled: Boolean,
     audioSessionId: Int
 ): Float {
-    var level by remember { mutableStateOf(0f) }
+    var level by remember { mutableFloatStateOf(0f) }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
     DisposableEffect(enabled, audioSessionId) {

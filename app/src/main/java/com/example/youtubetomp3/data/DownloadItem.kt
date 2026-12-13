@@ -14,5 +14,6 @@ data class DownloadItem(
     val fileSize: Long,
     val downloadDate: Long = System.currentTimeMillis(),
     val youtubeUrl: String,
-    val thumbnailUrl: String?
-) 
+    val thumbnailUrl: String?,
+    val moodTag: String? = null
+)

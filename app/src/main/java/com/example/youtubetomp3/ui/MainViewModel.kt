@@ -11,6 +11,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.youtubetomp3.R
 import com.example.youtubetomp3.data.DownloadItem
+import com.example.youtubetomp3.data.SavedPlaylist
 import com.example.youtubetomp3.repository.DownloadRepository
 import com.example.youtubetomp3.service.AudioPlayerService
 import com.example.youtubetomp3.service.AudioDownloadService
@@ -29,23 +30,41 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import android.media.MediaMetadataRetriever
-import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.edit
 import com.example.youtubetomp3.data.appDataStore
 import android.provider.MediaStore
 import android.content.ContentUris
 import android.content.IntentSender
 import android.app.RecoverableSecurityException
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
 import javax.inject.Inject
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import org.json.JSONArray
+import androidx.work.Constraints
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.workDataOf
+import androidx.lifecycle.Observer
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.callbackFlow
+import com.example.youtubetomp3.service.YouTubeDownloadWorker
+import java.util.concurrent.ConcurrentHashMap
 
  
 
@@ -71,6 +90,8 @@ class MainViewModel @Inject constructor(
     val deleteRequestEvents: SharedFlow<IntentSender> = _deleteRequestEvents.asSharedFlow()
 
     private var pendingDeleteUri: Uri? = null
+    private val enqueueingVideoIds = ConcurrentHashMap.newKeySet<String>()
+    private var duplicateCleanupStarted = false
 
     // Smoothing job for transform stage (0.70 -> ~0.90)
     private var transformSmoothingJob: Job? = null
@@ -95,6 +116,22 @@ class MainViewModel @Inject constructor(
     private var lastPersistedPos: Long = -1L
 
     private val KEY_LIBRARY_MOODS_JSON = stringPreferencesKey("library_moods_json")
+    private val KEY_AUTO_QUEUE = booleanPreferencesKey("auto_queue_enabled")
+    private val KEY_SAVED_PLAYLISTS = stringPreferencesKey("saved_playlists_json")
+    private val KEY_OTHER_AUDIO = stringPreferencesKey("other_audio_uris_json")
+    private val KEY_FORCE_MUSIC = stringPreferencesKey("music_uris_json")
+    private var libraryRefreshJob: Job? = null
+    @Volatile private var libraryScanJob: Job? = null
+    @Volatile private var libraryLoaded = false
+    private var userQueueSessionActive = false
+    private var userQueueHandoffJob: Job? = null
+    private var recentUserQueuePaths: List<String> = emptyList()
+    private var activePlaylistPaths: List<String>? = null
+    private val mediaStoreObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            requestLibraryRefresh()
+        }
+    }
 
     companion object {
         private const val NOTIFICATION_ID = 1
@@ -114,6 +151,10 @@ class MainViewModel @Inject constructor(
                     .collect { downloads ->
                         Log.d("MainViewModel", "Loaded ${downloads.size} downloads (flow)")
                         _uiState.update { it.copy(downloads = downloads) }
+                        if (!duplicateCleanupStarted) {
+                            duplicateCleanupStarted = true
+                            viewModelScope.launch(Dispatchers.IO) { removeDuplicateDownloadedTracks() }
+                        }
                     }
             } catch (e: Exception) {
                 Log.e("MainViewModel", "Failed to collect downloads flow", e)
@@ -163,11 +204,22 @@ class MainViewModel @Inject constructor(
                 val prefs = context.appDataStore.data.first()
                 val p = prefs[KEY_LAST_PATH]
                 val ms = prefs[KEY_LAST_POS] ?: 0L
+                val autoQ = prefs[KEY_AUTO_QUEUE] ?: true
                 if (!p.isNullOrBlank()) {
                     withContext(Dispatchers.Main) {
-                        _uiState.update { it.copy(currentlyPlayingPath = p, playbackPositionMs = ms) }
+                        _uiState.update {
+                            it.copy(
+                                currentlyPlayingPath = p,
+                                playbackPositionMs = ms,
+                                autoQueueEnabled = autoQ
+                            )
+                        }
                         lastPersistedPath = p
                         lastPersistedPos = ms
+                    }
+                } else {
+                    withContext(Dispatchers.Main) {
+                        _uiState.update { it.copy(autoQueueEnabled = autoQ) }
                     }
                 }
             } catch (_: Exception) { }
@@ -178,8 +230,7 @@ class MainViewModel @Inject constructor(
                 audioPlayerService.events.collect { ev ->
                     when (ev) {
                         is com.example.youtubetomp3.service.AudioPlayerService.PlayerEvent.TrackEnded -> {
-                            // Prefer ExoPlayer's next when available; otherwise fall back to our computed queue.
-                            playNext()
+                            handleTrackEnded(ev.finishedPath, ev.autoAdvanced)
                         }
                         is com.example.youtubetomp3.service.AudioPlayerService.PlayerEvent.AutoClosed -> {
                             // Handle auto-closed event
@@ -190,13 +241,80 @@ class MainViewModel @Inject constructor(
                 Log.e("MainViewModel", "Player events collection failed", e)
             }
         }
+        viewModelScope.launch {
+            @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+            callbackFlow {
+                val workInfos = WorkManager.getInstance(context)
+                    .getWorkInfosByTagLiveData(YouTubeDownloadWorker.TAG)
+                val observer = Observer<List<WorkInfo>> { trySend(it) }
+                workInfos.observeForever(observer)
+                awaitClose { workInfos.removeObserver(observer) }
+            }.collect { infos ->
+                val activeCandidates = infos.filter { !it.state.isFinished }
+                val seenVideoIds = mutableSetOf<String>()
+                val active = activeCandidates.filter { work ->
+                    val videoId = work.tags.firstOrNull {
+                        it.startsWith(YouTubeDownloadWorker.VIDEO_ID_TAG_PREFIX)
+                    }?.removePrefix(YouTubeDownloadWorker.VIDEO_ID_TAG_PREFIX)
+                    if (videoId == null || seenVideoIds.add(videoId)) {
+                        true
+                    } else {
+                        WorkManager.getInstance(context).cancelWorkById(work.id)
+                        Log.w("MainViewModel", "Cancelled duplicate active download for $videoId")
+                        false
+                    }
+                }
+                val running = active.firstOrNull { it.state == WorkInfo.State.RUNNING }
+                val cards = active.map { work ->
+                    val progressData = work.progress
+                    val duration = progressData.getLong(YouTubeDownloadWorker.KEY_DURATION_MS, 0L)
+                    DownloadQueueCardState(
+                        id = work.id.toString(),
+                        title = progressData.getString(YouTubeDownloadWorker.KEY_TITLE)
+                            ?.takeIf { it.isNotBlank() } ?: "Preparing music",
+                        thumbnailUrl = progressData.getString(YouTubeDownloadWorker.KEY_THUMBNAIL)
+                            ?.takeIf { it.isNotBlank() },
+                        stage = progressData.getString(YouTubeDownloadWorker.KEY_STAGE)
+                            ?: YouTubeDownloadWorker.STAGE_FETCHING,
+                        progress = (progressData.getInt(YouTubeDownloadWorker.KEY_PROGRESS, 0) / 100f)
+                            .coerceIn(0f, 1f),
+                        durationMs = duration.takeIf { it > 0L }
+                    )
+                }
+                val progress = running?.progress?.getInt(YouTubeDownloadWorker.KEY_PROGRESS, 0) ?: 0
+                val title = running?.progress?.getString(YouTubeDownloadWorker.KEY_TITLE)
+                _uiState.update { state ->
+                    state.copy(
+                        activeDownloads = active.size,
+                        downloadQueueCards = cards,
+                        isLoading = active.isNotEmpty() || state.isLoading && state.activeDownloads == 0,
+                        currentDownloadProgress = if (active.isEmpty()) 0f else progress / 100f,
+                        currentProgressLabel = when {
+                            active.size > 1 -> ""
+                            running != null -> title?.let { "Downloading $it" } ?: "Downloading"
+                            active.isNotEmpty() -> "Download queued"
+                            else -> ""
+                        },
+                        progressIndeterminate = active.isNotEmpty() && (running == null || progress == 0)
+                    )
+                }
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val prefs = context.appDataStore.data.first()
+                _uiState.update { it.copy(savedPlaylists = decodePlaylists(prefs[KEY_SAVED_PLAYLISTS])) }
+            } catch (_: Exception) { }
+        }
+        registerMediaStoreObserver()
         createNotificationChannel()
     }
 
     fun scanLibrary(force: Boolean = false) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val alreadyLoaded = uiState.value.librarySongs.isNotEmpty() && !force
-            if (alreadyLoaded) return@launch
+        if (libraryLoaded && !force) return
+        if (libraryScanJob?.isActive == true && !force) return
+        libraryScanJob?.cancel()
+        libraryScanJob = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             _uiState.update { it.copy(libraryLoading = true, libraryError = null) }
             try {
                 val resolver = context.contentResolver
@@ -210,11 +328,15 @@ class MainViewModel @Inject constructor(
                     MediaStore.Audio.Media.TITLE,
                     MediaStore.Audio.Media.ARTIST,
                     MediaStore.Audio.Media.DURATION,
-                    MediaStore.Audio.Media.MIME_TYPE
+                    MediaStore.Audio.Media.MIME_TYPE,
+                    MediaStore.Audio.Media.IS_MUSIC
                 )
-                val selection = "(${MediaStore.Audio.Media.IS_MUSIC}!=0) AND (${MediaStore.Audio.Media.MIME_TYPE} IN (?,?,?))"
-                val selectionArgs = arrayOf("audio/mp4", "audio/m4a", "audio/mpeg")
+                val selection = "${MediaStore.Audio.Media.MIME_TYPE} LIKE ?"
+                val selectionArgs = arrayOf("audio/%")
                 val sortOrder = MediaStore.Audio.Media.DATE_ADDED + " DESC"
+                val preferences = context.appDataStore.data.first()
+                val otherUris = decodeUriSet(preferences[KEY_OTHER_AUDIO])
+                val musicUris = decodeUriSet(preferences[KEY_FORCE_MUSIC])
 
                 val items = mutableListOf<com.example.youtubetomp3.data.LibrarySong>()
                 resolver.query(collection, projection, selection, selectionArgs, sortOrder)?.use { c ->
@@ -222,286 +344,142 @@ class MainViewModel @Inject constructor(
                     val titleCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
                     val artistCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
                     val durCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+                    val isMusicCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.IS_MUSIC)
                     while (c.moveToNext()) {
                         val id = c.getLong(idCol)
                         val title = c.getString(titleCol) ?: "Unknown Title"
                         val artist = c.getString(artistCol)
                         val duration = c.getLong(durCol)
                         val contentUri = ContentUris.withAppendedId(collection, id)
-                        items.add(com.example.youtubetomp3.data.LibrarySong(
+                        val uri = contentUri.toString()
+                        val song = com.example.youtubetomp3.data.LibrarySong(
                             title = title,
                             artist = artist,
                             durationMs = duration,
-                            uri = contentUri.toString()
-                        ))
+                            uri = uri,
+                            isOtherAudio = uri in otherUris || (c.getInt(isMusicCol) == 0 && uri !in musicUris)
+                        )
+                        items.add(song)
                     }
                 }
                 withContext(Dispatchers.Main) {
-                    _uiState.update { it.copy(librarySongs = items, libraryLoading = false, libraryError = null) }
+                    _uiState.update {
+                        it.copy(
+                            librarySongs = items.filterNot { song -> song.isOtherAudio },
+                            otherAudioSongs = items.filter { song -> song.isOtherAudio },
+                            libraryLoading = false,
+                            libraryError = null
+                        )
+                    }
+                    libraryLoaded = true
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     _uiState.update { it.copy(libraryLoading = false, libraryError = e.message ?: "Failed to scan library") }
                 }
+            } finally {
+                if (libraryScanJob === kotlinx.coroutines.currentCoroutineContext()[Job]) {
+                    libraryScanJob = null
+                }
             }
         }
+        libraryScanJob?.start()
     }
 
-    @androidx.media3.common.util.UnstableApi
     fun convertToMP3(youtubeUrl: String) {
-        // Prevent concurrent conversions
-        if (uiState.value.isLoading) {
-            Log.w("MainViewModel", "Conversion already in progress, ignoring YouTube request")
+        val videoId = extractVideoId(youtubeUrl)
+        if (videoId == null) {
+            _uiState.update { it.copy(error = "Invalid YouTube URL. Please check the URL format.") }
             return
         }
-        Log.d("MainViewModel", "Starting download for URL: $youtubeUrl")
+        if (!enqueueingVideoIds.add(videoId)) {
+            _uiState.update { it.copy(error = "This song is already being added to downloads.") }
+            return
+        }
+        val normalizedUrl = if (youtubeUrl.trim().matches(Regex("^[A-Za-z0-9_-]{11}$"))) {
+            "https://www.youtube.com/watch?v=${youtubeUrl.trim()}"
+        } else youtubeUrl.trim()
         viewModelScope.launch {
-            _uiState.update { it.copy(
-                isLoading = true,
-                error = null,
-                currentDownloadProgress = 0f,
-                downloadedBytes = 0L,
-                totalBytes = null,
-                showByteProgress = false
-            ) }
-            
-            // Show initial notification
-            notifyInProgress = true
-            updateProgressNotification("Starting download...", null, indeterminate = true, force = true)
-            
+            val workManager = WorkManager.getInstance(context)
+            val uniqueName = "${YouTubeDownloadWorker.UNIQUE_WORK_PREFIX}$videoId"
             try {
-                // Extract video ID from URL
-                val videoId = extractVideoId(youtubeUrl)
-                Log.d("MainViewModel", "Extracted video ID: $videoId")
-                if (videoId == null) {
-                    _uiState.update { 
-                        it.copy(
-                            isLoading = false, 
-                            error = "Invalid YouTube URL. Please check the URL format."
-                        ) 
-                    }
-                    completeNotification("Invalid YouTube URL")
+                val alreadyDownloaded = withContext(Dispatchers.IO) {
+                    downloadRepository.getAllDownloads().any { extractVideoId(it.youtubeUrl) == videoId }
+                }
+                if (alreadyDownloaded) {
+                    _uiState.update { it.copy(error = "This song is already downloaded.") }
                     return@launch
                 }
-                
-                // Fetch basic metadata via NewPipe for naming (no YouTube Data API)
-                Log.d("MainViewModel", "Fetching video metadata via NewPipe...")
-                updateProgressNotification("Fetching video information...", null, indeterminate = true)
-                val videoTitle = try {
-                    val info = withContext(Dispatchers.IO) {
-                        val handler = newPipeLinkProcessor.normalizeVideoUrl(youtubeUrl)
-                        newPipeLinkProcessor.fetchStreamInfo(handler.url)
+
+                val duplicateActiveWork = withContext(Dispatchers.IO) {
+                    workManager.getWorkInfosByTag(YouTubeDownloadWorker.videoIdTag(videoId)).get().any { work ->
+                        !work.state.isFinished
                     }
-                    info.name ?: "YouTube Video ($videoId)"
-                } catch (e: Exception) {
-                    Log.w("MainViewModel", "NewPipe metadata fetch failed, using fallback", e)
-                    "YouTube Video ($videoId)"
                 }
-
-                val thumbnailUrl = try {
-                    val info = withContext(Dispatchers.IO) {
-                        val handler = newPipeLinkProcessor.normalizeVideoUrl(youtubeUrl)
-                        newPipeLinkProcessor.fetchStreamInfo(handler.url)
-                    }
-                    info.thumbnails?.firstOrNull()?.url
-                } catch (_: Exception) {
-                    null
-                }
-                Log.d("MainViewModel", "Video title: ${videoTitle}")
-                updateProgressNotification("Preparing conversion", null, indeterminate = true)
-                
-                // Download via NewPipe + convert using Media3 Transformer (handled by MP3DownloadService)
-                Log.d("MainViewModel", "Starting MP3 conversion...")
-                val filePath = try {
-                    audioDownloadService.downloadMP3FromYouTube(
-                        youtubeUrl = youtubeUrl,
-                        title = videoTitle,
-                        onProgress = { progress ->
-                            val p = progress.coerceIn(0f, 1f)
-                            var label = ""
-                            var indeterminate = false
-
-                            when {
-                                p < 0.25f -> {
-                                    label = "Fetching info"
-                                }
-                                p < 0.60f -> {
-                                    label = "Downloading audio"
-                                }
-                                p < 0.70f -> {
-                                    label = "Preparing conversion"
-                                }
-                                p < 0.95f -> {
-                                    label = "Converting"
-                                    indeterminate = true
-
-                                    // Start/maintain smoothing from current progress up to ~0.90
-                                    if (transformSmoothingJob?.isActive != true) {
-                                        transformSmoothingJob = viewModelScope.launch {
-                                            var local = uiState.value.currentDownloadProgress
-                                            if (local < 0.70f) local = 0.70f
-                                            while (isActive) {
-                                                delay(500)
-                                                val current = uiState.value.currentDownloadProgress
-                                                val target = 0.90f
-                                                if (current >= 0.95f || !uiState.value.isLoading || !uiState.value.progressIndeterminate) break
-                                                val next = (current + 0.01f).coerceAtMost(target)
-                                                _uiState.update { it.copy(currentDownloadProgress = next) }
-                                                if (next >= target) break
-                                            }
-                                        }
-                                    }
-                                }
-                                p < 1.0f -> {
-                                    label = "Finishing up"
-                                }
-                                else -> {
-                                    label = "Completed"
-                                }
-                            }
-
-                            // Cancel smoothing once we reach finishing or completion
-                            if (p >= 0.95f) {
-                                transformSmoothingJob?.cancel()
-                                indeterminate = false
-                            }
-
-                            // Debounce UI recompositions (Compose state) to avoid main-thread jank
-                            val percentIntLocal = (p * 100).toInt()
-                            val nowTs = System.currentTimeMillis()
-                            val shouldUiUpdate =
-                                (nowTs - uiProgressLastTs) >= 250L ||
-                                kotlin.math.abs(percentIntLocal - uiProgressLastPercent) >= 2 ||
-                                (label != uiProgressLastLabel)
-
-                            if (shouldUiUpdate) {
-                                uiProgressLastTs = nowTs
-                                uiProgressLastPercent = percentIntLocal
-                                uiProgressLastLabel = label
-
-                                _uiState.update { it.copy(
-                                    currentDownloadProgress = if (p < 0.95f && it.progressIndeterminate) it.currentDownloadProgress else p,
-                                    currentProgressLabel = label,
-                                    progressIndeterminate = indeterminate,
-                                    showByteProgress = if (p < 0.60f) it.showByteProgress else false
-                                ) }
-
-                                // Throttled progress notification (already self-throttled inside)
-                                val percentInt = if (!indeterminate) (_uiState.value.currentDownloadProgress * 100).toInt() else null
-                                val notifyLabel = if (_uiState.value.showByteProgress && _uiState.value.downloadedBytes > 0L) {
-                                    val dl = _uiState.value.downloadedBytes
-                                    val tot = _uiState.value.totalBytes
-                                    val dlStr = formatMB(dl)
-                                    val totStr = tot?.let { formatMB(it) }
-                                    if (totStr != null) "$label ${dlStr} / ${totStr}" else "$label ${dlStr}"
-                                } else label
-                                updateProgressNotification(notifyLabel, percentInt, indeterminate)
-                            }
-                        }
-                        ,
-                        onByteProgress = byteProgress@ { downloaded, total ->
-                            // Debounce byte-level UI updates to at most ~4/sec or when >=256 KiB delta
-                            val now = System.currentTimeMillis()
-                            val deltaTimeOk = (now - byteUiLastTs) >= 250L
-                            val deltaBytesOk = kotlin.math.abs(downloaded - byteUiLastBytes) >= 256 * 1024
-                            if (!(deltaTimeOk || deltaBytesOk)) return@byteProgress
-
-                            byteUiLastTs = now
-                            byteUiLastBytes = downloaded
-
-                            _uiState.update { it.copy(
-                                downloadedBytes = downloaded,
-                                totalBytes = total,
-                                showByteProgress = true,
-                                currentProgressLabel = "Downloading audio"
-                            ) }
-
-                            // Also reflect bytes in notification occasionally (percent is already driven by onProgress)
-                            val percentInt = (_uiState.value.currentDownloadProgress * 100).toInt()
-                            val dlStr = formatMB(downloaded)
-                            val totStr = total?.let { formatMB(it) }
-                            val lbl = if (totStr != null) "Downloading audio ${dlStr} / ${totStr}" else "Downloading audio ${dlStr}"
-                            updateProgressNotification(lbl, percentInt, indeterminate = false)
-                        }
-                    )
-                } catch (e: Exception) {
-                    Log.e("MainViewModel", "Download failed", e)
-                    transformSmoothingJob?.cancel()
-                    _uiState.update { 
-                        it.copy(
-                            isLoading = false, 
-                            error = "Failed to download video: ${e.message}. Please try again.",
-                            showByteProgress = false
-                        ) 
-                    }
-                    completeNotification("Download failed: ${e.message}")
+                if (duplicateActiveWork) {
+                    _uiState.update { it.copy(error = "This song is already queued or downloading.") }
                     return@launch
                 }
-                
-                Log.d("MainViewModel", "Download completed. File path: $filePath")
-                
-                // Create download item with real metadata
-                val resolvedArtist = resolveArtist(filePath) ?: "Unknown Artist"
-                val resolvedDuration = resolveDuration(filePath) ?: "Unknown"
-                val download = DownloadItem(
-                    title = videoTitle,
-                    artist = resolvedArtist,
-                    duration = resolvedDuration,
-                    filePath = filePath,
-                    fileSize = getFileSize(filePath),
-                    youtubeUrl = youtubeUrl,
-                    thumbnailUrl = thumbnailUrl
-                )
-                
-                try {
-                    Log.d("MainViewModel", "Saving to database...")
-                    downloadRepository.insertDownload(download)
-                    Log.d("MainViewModel", "Download saved successfully")
-                } catch (e: Exception) {
-                    Log.e("MainViewModel", "Failed to save download", e)
-                    _uiState.update { 
-                        it.copy(
-                            isLoading = false, 
-                            error = "Failed to save download info: ${e.message}"
-                        ) 
-                    }
-                    completeNotification("Failed to save download info")
-                    return@launch
+
+                val request = OneTimeWorkRequestBuilder<YouTubeDownloadWorker>()
+                    .setInputData(workDataOf(
+                        YouTubeDownloadWorker.KEY_URL to normalizedUrl,
+                        YouTubeDownloadWorker.KEY_VIDEO_ID to videoId
+                    ))
+                    .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                    .addTag(YouTubeDownloadWorker.TAG)
+                    .addTag(YouTubeDownloadWorker.videoIdTag(videoId))
+                    .build()
+                withContext(Dispatchers.IO) {
+                    workManager.enqueueUniqueWork(uniqueName, ExistingWorkPolicy.KEEP, request).result.get()
                 }
-                
-                _uiState.update { 
-                    it.copy(
-                        isLoading = false, 
-                        currentDownloadProgress = 0f,
-                        currentProgressLabel = "",
-                        progressIndeterminate = false,
-                        error = null,
-                        showByteProgress = false,
-                        downloadedBytes = 0L,
-                        totalBytes = null
-                    ) 
-                }
-                
-                completeNotification("Download completed: ${videoTitle}")
-                // Clear notification after a delay
-                kotlinx.coroutines.delay(3000)
-                clearNotification()
-                Log.d("MainViewModel", "Download process completed successfully")
-                
+                _uiState.update { it.copy(error = null) }
             } catch (e: Exception) {
-                Log.e("MainViewModel", "Convert to MP3 failed", e)
-                transformSmoothingJob?.cancel()
-                _uiState.update { 
-                    it.copy(
-                        isLoading = false, 
-                        error = "Failed to convert video: ${e.message}. Please try again."
-                    ) 
-                }
-                completeNotification("Download failed: ${e.message}")
+                Log.e("MainViewModel", "Failed to queue download for $videoId", e)
+                _uiState.update { it.copy(error = "Failed to add download: ${e.message ?: "unknown error"}") }
+            } finally {
+                enqueueingVideoIds.remove(videoId)
             }
         }
     }
 
+    private suspend fun removeDuplicateDownloadedTracks() {
+        try {
+            val all = downloadRepository.getAllDownloads()
+            val groups = all.mapNotNull { item ->
+                extractVideoId(item.youtubeUrl)?.let { it to item }
+            }.groupBy({ it.first }, { it.second })
+            val duplicateGroups = groups.values.filter { it.size > 1 }
+            if (duplicateGroups.isEmpty()) return
+
+            val pathsSharedWithOtherSongs = all.groupBy { it.filePath }
+                .filterValues { rows -> rows.mapNotNull { extractVideoId(it.youtubeUrl) }.distinct().size > 1 }
+                .keys
+            val currentlyPlaying = uiState.value.currentlyPlayingPath
+            var removedCount = 0
+            duplicateGroups.forEach { group ->
+                val keep = group.firstOrNull { it.filePath == currentlyPlaying }
+                    ?: group.maxByOrNull { it.downloadDate }
+                    ?: return@forEach
+                group.filterNot { it.id == keep.id }.forEach { duplicate ->
+                    val protectedPath = duplicate.filePath == keep.filePath ||
+                        duplicate.filePath == currentlyPlaying || duplicate.filePath in pathsSharedWithOtherSongs
+                    val fileRemoved = protectedPath || audioDownloadService.deleteMP3File(duplicate.filePath)
+                    if (fileRemoved) {
+                        downloadRepository.deleteDownload(duplicate.id)
+                        removedCount++
+                    } else {
+                        Log.w("MainViewModel", "Kept duplicate record ${duplicate.id}; backing file could not be safely removed")
+                    }
+                }
+            }
+            if (removedCount > 0) Log.i("MainViewModel", "Removed $removedCount duplicate download records")
+        } catch (e: Exception) {
+            Log.e("MainViewModel", "Duplicate download cleanup failed", e)
+        }
+    }
     @androidx.media3.common.util.UnstableApi
     fun convertLocalFile(uri: Uri) {
         // Prevent concurrent conversions
@@ -589,6 +567,7 @@ class MainViewModel @Inject constructor(
 
                 try {
                     downloadRepository.insertDownload(download)
+                    scanLibrary(force = true)
                 } catch (e: Exception) {
                     Log.e("MainViewModel", "Failed to save local conversion", e)
                     _uiState.update {
@@ -627,6 +606,9 @@ class MainViewModel @Inject constructor(
         Log.d("MainViewModel", "Playing audio: $filePath")
         viewModelScope.launch {
             try {
+                userQueueHandoffJob?.cancel()
+                userQueueSessionActive = false
+                activePlaylistPaths = null
                 // Resume only if the underlying player has the same item loaded.
                 // After app relaunch, UI may restore `currentlyPlayingPath` but ExoPlayer has no media item prepared yet.
                 val canResume = try {
@@ -649,9 +631,12 @@ class MainViewModel @Inject constructor(
                 val lib = uiState.value.librarySongs.map { it.uri }
                 val downloads = uiState.value.downloads
                 val isLibrary = lib.contains(filePath)
+                val isOtherAudio = uiState.value.otherAudioSongs.any { it.uri == filePath }
 
                 // Mood-based queue for downloads: if the chosen track has a moodTag, prefer that mood first.
-                val list = if (isLibrary) {
+                val list = if (isOtherAudio) {
+                    listOf(filePath)
+                } else if (isLibrary) {
                     lib
                 } else {
                     val picked = downloads.find { it.filePath == filePath }
@@ -693,10 +678,243 @@ class MainViewModel @Inject constructor(
 
     fun playNextFor(filePath: String) {
         audioPlayerService.playNextInQueue(filePath)
+        // Explicit user requests must stay in their chosen order even when shuffle is enabled.
+        audioPlayerService.setShuffle(false)
+        appendToUserQueue(filePath, playNext = true)
     }
 
     fun addToQueue(filePath: String) {
-        audioPlayerService.addToQueue(filePath)
+        val state = uiState.value
+        val insertAfter = state.userQueue.lastOrNull() ?: state.currentlyPlayingPath
+        audioPlayerService.addToQueue(filePath, insertAfter)
+        audioPlayerService.setShuffle(false)
+        appendToUserQueue(filePath, playNext = false)
+    }
+
+    fun playQueuedItem(filePath: String) {
+        if (!audioPlayerService.playQueueItem(filePath)) return
+        _uiState.update { state ->
+            val index = state.userQueue.indexOf(filePath)
+            if (index < 0) state else state.copy(userQueue = state.userQueue.drop(index))
+        }
+        userQueueSessionActive = true
+        userQueueHandoffJob?.cancel()
+    }
+
+    private fun appendToUserQueue(filePath: String, playNext: Boolean) {
+        userQueueSessionActive = true
+        userQueueHandoffJob?.cancel()
+        _uiState.update { state ->
+            val without = state.userQueue.filter { it != filePath }
+            val next = if (playNext) {
+                val cur = state.currentlyPlayingPath
+                val curIdx = without.indexOf(cur)
+                if (curIdx >= 0) {
+                    without.toMutableList().apply { add(curIdx + 1, filePath) }
+                } else {
+                    listOf(filePath) + without
+                }
+            } else {
+                without + filePath
+            }
+            recentUserQueuePaths = next
+            state.copy(userQueue = next)
+        }
+    }
+
+    fun setAutoQueueEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(autoQueueEnabled = enabled) }
+        viewModelScope.launch {
+            try {
+                context.appDataStore.edit { it[KEY_AUTO_QUEUE] = enabled }
+            } catch (_: Exception) { }
+        }
+    }
+
+    /**
+     * User-only queue for UI: currently playing (if in user queue) + next up to 9 upcoming user songs.
+     */
+    fun getUserQueueDisplay(): List<String> {
+        val uq = uiState.value.userQueue
+        if (uq.isEmpty()) return emptyList()
+        val cur = uiState.value.currentlyPlayingPath
+        val start = uq.indexOf(cur).let { if (it >= 0) it else 0 }
+        return uq.drop(start).take(10)
+    }
+
+    @Deprecated("Use getUserQueueDisplay() for the user-only queue UI")
+    fun getQueueSnapshot(): Pair<List<String>, Int> {
+        val paths = getUserQueueDisplay()
+        val cur = uiState.value.currentlyPlayingPath
+        val idx = paths.indexOf(cur)
+        return paths to idx
+    }
+
+    private fun handleTrackEnded(finishedPath: String?, autoAdvanced: Boolean) {
+        val finished = finishedPath ?: uiState.value.currentlyPlayingPath
+        val previousQueue = uiState.value.userQueue
+        val finishedWasQueued = finished != null && previousQueue.contains(finished)
+        val remaining = if (finished != null) {
+            previousQueue.filter { it != finished }
+        } else {
+            previousQueue
+        }
+        if (userQueueSessionActive && finishedWasQueued) {
+            _uiState.update { it.copy(userQueue = remaining) }
+        }
+
+        if (userQueueSessionActive && finishedWasQueued && remaining.isEmpty()) {
+            // Last explicitly queued song finished → stop any auto-advanced next track,
+            // wait five seconds, then start separate auto recommendations or stop.
+            if (autoAdvanced) {
+                try { audioPlayerService.pauseAudio() } catch (_: Exception) { }
+            }
+            userQueueHandoffJob?.cancel()
+            userQueueHandoffJob = viewModelScope.launch {
+                delay(5000)
+                if (!userQueueSessionActive) return@launch
+                if (uiState.value.userQueue.isNotEmpty()) return@launch
+                if (uiState.value.autoQueueEnabled) {
+                    startAutoRecommendations()
+                } else {
+                    audioPlayerService.stopAudio()
+                }
+                userQueueSessionActive = false
+            }
+            return
+        }
+
+        if (userQueueSessionActive && remaining.isNotEmpty()) {
+            val expected = remaining.firstOrNull()
+            val cur = audioPlayerService.getPlayer()?.currentMediaItem?.localConfiguration?.uri?.toString()
+            if (expected != null && cur != expected) {
+                // Recover when the native queue ended or skipped outside the explicit user queue.
+                audioPlayerService.setQueue(remaining, 0)
+            }
+            return
+        }
+
+        // Playlist fully ended (or no user-queue session): advance / wrap via playNext.
+        if (!autoAdvanced) {
+            playNext()
+        }
+    }
+
+    private fun startAutoRecommendations() {
+        val lib = uiState.value.librarySongs.map { it.uri }
+        if (lib.isEmpty()) {
+            audioPlayerService.stopAudio()
+            return
+        }
+        val exclude = recentUserQueuePaths.toSet()
+        val pool = lib.filter { it !in exclude }.ifEmpty { lib }.shuffled()
+        // Auto recommendations must NOT appear in the user queue list.
+        _uiState.update { it.copy(userQueue = emptyList()) }
+        audioPlayerService.setQueue(pool, 0)
+        audioPlayerService.setShuffle(uiState.value.shuffleEnabled)
+        audioPlayerService.setRepeatOne(uiState.value.repeatOne)
+        userQueueSessionActive = false
+    }
+
+    fun saveCurrentQueueAsPlaylist(name: String): Boolean {
+        return savePlaybackOrderAsPlaylist(name)
+    }
+
+    fun saveShuffledPlaybackAsPlaylist(name: String): Boolean {
+        if (!uiState.value.shuffleEnabled) return false
+        return savePlaybackOrderAsPlaylist(name)
+    }
+
+    private fun savePlaybackOrderAsPlaylist(name: String): Boolean {
+        val cleanName = name.trim().take(48)
+        if (cleanName.isBlank()) return false
+        val otherUris = uiState.value.otherAudioSongs.mapTo(mutableSetOf()) { it.uri }
+        val paths = audioPlayerService.getCurrentPlaybackOrderPaths().filterNot { it in otherUris }
+        if (paths.isEmpty()) return false
+        viewModelScope.launch(Dispatchers.IO) {
+            val existing = uiState.value.savedPlaylists.filterNot { it.name.equals(cleanName, true) }
+            val updated = existing + SavedPlaylist(cleanName, paths)
+            context.appDataStore.edit { it[KEY_SAVED_PLAYLISTS] = encodePlaylists(updated) }
+            _uiState.update { it.copy(savedPlaylists = updated) }
+        }
+        return true
+    }
+
+    fun playSavedPlaylist(playlist: SavedPlaylist) {
+        val available = (uiState.value.librarySongs.map { it.uri } +
+            uiState.value.otherAudioSongs.map { it.uri } +
+            uiState.value.downloads.map { it.filePath }).toSet()
+        val paths = playlist.songs.filter { it in available }
+        if (paths.isEmpty()) {
+            _uiState.update { it.copy(error = "This playlist has no available tracks") }
+            return
+        }
+        userQueueHandoffJob?.cancel()
+        userQueueSessionActive = false
+        activePlaylistPaths = paths
+        _uiState.update { it.copy(userQueue = emptyList(), shuffleEnabled = false, repeatOne = false) }
+        audioPlayerService.setQueue(paths, 0)
+        audioPlayerService.setShuffle(false)
+        audioPlayerService.setRepeatOne(false)
+    }
+
+    fun deleteSavedPlaylist(name: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val updated = uiState.value.savedPlaylists.filterNot { it.name == name }
+            context.appDataStore.edit { it[KEY_SAVED_PLAYLISTS] = encodePlaylists(updated) }
+            _uiState.update { it.copy(savedPlaylists = updated) }
+        }
+    }
+
+    fun setSongAsOtherAudio(path: String, isOther: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val prefs = context.appDataStore.data.first()
+            val uris = decodeUriSet(prefs[KEY_OTHER_AUDIO]).toMutableSet()
+            val musicUris = decodeUriSet(prefs[KEY_FORCE_MUSIC]).toMutableSet()
+            if (isOther) uris.add(path) else uris.remove(path)
+            if (isOther) musicUris.remove(path) else musicUris.add(path)
+            val updatedPlaylists = if (isOther) {
+                uiState.value.savedPlaylists.mapNotNull { playlist ->
+                    val songs = playlist.songs.filterNot { it == path }
+                    playlist.takeIf { songs.isNotEmpty() }?.copy(songs = songs)
+                }
+            } else uiState.value.savedPlaylists
+            context.appDataStore.edit {
+                it[KEY_OTHER_AUDIO] = JSONArray(uris.toList()).toString()
+                it[KEY_FORCE_MUSIC] = JSONArray(musicUris.toList()).toString()
+                it[KEY_SAVED_PLAYLISTS] = encodePlaylists(updatedPlaylists)
+            }
+            _uiState.update { it.copy(savedPlaylists = updatedPlaylists) }
+            scanLibrary(force = true)
+        }
+    }
+
+    private fun decodeUriSet(raw: String?): Set<String> = try {
+        val json = JSONArray(raw ?: "[]")
+        (0 until json.length()).mapNotNull { json.optString(it).takeIf { value -> value.isNotBlank() } }.toSet()
+    } catch (_: Exception) { emptySet() }
+
+    private fun decodePlaylists(raw: String?): List<SavedPlaylist> = try {
+        val json = JSONArray(raw ?: "[]")
+        (0 until json.length()).mapNotNull { index ->
+            val item = json.optJSONObject(index) ?: return@mapNotNull null
+            val songsJson = item.optJSONArray("songs") ?: return@mapNotNull null
+            val songs = (0 until songsJson.length()).mapNotNull { songsJson.optString(it).takeIf { value -> value.isNotBlank() } }
+            item.optString("name").takeIf { it.isNotBlank() && songs.isNotEmpty() }?.let { SavedPlaylist(it, songs) }
+        }
+    } catch (_: Exception) { emptyList() }
+
+    private fun encodePlaylists(playlists: List<SavedPlaylist>): String = JSONArray().apply {
+        playlists.forEach { playlist ->
+            put(JSONObject().put("name", playlist.name).put("songs", JSONArray(playlist.songs)))
+        }
+    }.toString()
+
+    fun fadeOutAndStopPlayback() {
+        userQueueHandoffJob?.cancel()
+        userQueueSessionActive = false
+        _uiState.update { it.copy(userQueue = emptyList()) }
+        audioPlayerService.fadeOutAndStop(durationMs = 500L)
     }
 
     fun updateDownloadMoodTag(downloadId: Long, moodTag: String?) {
@@ -859,12 +1077,9 @@ class MainViewModel @Inject constructor(
     
     fun stopAudio() {
         Log.d("MainViewModel", "Stopping audio")
+        userQueueHandoffJob?.cancel()
+        userQueueSessionActive = false
         audioPlayerService.stopAudio()
-    }
-
-    fun releasePlayer() {
-        Log.d("MainViewModel", "Releasing player resources")
-        audioPlayerService.release()
     }
 
     fun resumeLastPlayback() {
@@ -894,6 +1109,10 @@ class MainViewModel @Inject constructor(
     private fun currentList(): List<String> {
         val state = uiState.value
         val cur = state.currentlyPlayingPath
+        activePlaylistPaths?.let { playlist ->
+            if (cur == null || cur in playlist) return playlist
+        }
+        if (state.otherAudioSongs.any { it.uri == cur }) return listOf(cur!!)
         val lib = state.librarySongs
         return if (cur != null && lib.any { it.uri == cur }) {
             lib.map { it.uri }
@@ -912,6 +1131,11 @@ class MainViewModel @Inject constructor(
     fun playIndex(index: Int) {
         val list = currentList()
         if (index in list.indices) {
+            activePlaylistPaths?.let { playlist ->
+                audioPlayerService.setQueue(playlist, index)
+                audioPlayerService.setShuffle(false)
+                return
+            }
             playAudio(list[index])
         }
     }
@@ -921,6 +1145,16 @@ class MainViewModel @Inject constructor(
         val hasNext = try { player?.hasNextMediaItem() == true } catch (_: Exception) { false }
         if (hasNext) {
             audioPlayerService.skipToNext()
+            return
+        }
+
+        activePlaylistPaths?.let { paths ->
+            audioPlayerService.setQueue(paths, 0)
+            audioPlayerService.setShuffle(false)
+            return
+        }
+        if (uiState.value.otherAudioSongs.any { it.uri == uiState.value.currentlyPlayingPath }) {
+            audioPlayerService.stopAudio()
             return
         }
 
@@ -936,19 +1170,8 @@ class MainViewModel @Inject constructor(
     }
 
     fun playPrevious() {
-        val player = try { audioPlayerService.getPlayer() } catch (_: Exception) { null }
-        val hasPrev = try { player?.hasPreviousMediaItem() == true } catch (_: Exception) { false }
-        if (hasPrev) {
-            audioPlayerService.skipToPrevious()
-            return
-        }
-
-        val list = currentList()
-        val idx = currentIndex()
-        Log.d("MainViewModel", "No previous media item reported by player. Falling back. listSize=${list.size} curIdx=${idx}")
-        if (list.isEmpty()) return
-        val target = if (idx == null) 0 else (idx - 1).coerceAtLeast(0)
-        playIndex(target)
+        // Standardize on a 15-second restart threshold; earlier taps go to the prior track.
+        audioPlayerService.playPrevious(restartThresholdMs = 15_000L)
     }
 
     fun seekToPercent(percent: Float) {
@@ -970,6 +1193,7 @@ class MainViewModel @Inject constructor(
                     audioDownloadService.deleteMP3File(it.filePath)
                     // Delete from database
                     downloadRepository.deleteDownload(downloadId)
+                    scanLibrary(force = true)
                     Log.d("MainViewModel", "Download deleted successfully")
                 }
             } catch (e: Exception) {
@@ -1201,5 +1425,39 @@ class MainViewModel @Inject constructor(
             val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             notificationManager.cancel(NOTIFICATION_ID)
         }
+    }
+
+    private fun registerMediaStoreObserver() {
+        try {
+            context.contentResolver.registerContentObserver(
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                true,
+                mediaStoreObserver
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                context.contentResolver.registerContentObserver(
+                    MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL),
+                    true,
+                    mediaStoreObserver
+                )
+            }
+        } catch (e: Exception) {
+            Log.w("MainViewModel", "Failed to register MediaStore observer", e)
+        }
+    }
+
+    private fun requestLibraryRefresh() {
+        libraryRefreshJob?.cancel()
+        libraryRefreshJob = viewModelScope.launch {
+            delay(300)
+            scanLibrary(force = true)
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        try {
+            context.contentResolver.unregisterContentObserver(mediaStoreObserver)
+        } catch (_: Exception) { }
     }
 }

@@ -109,7 +109,11 @@ class PlaybackForegroundService : Service() {
             })
             .build()
 
-        // Session token wiring is optional; omit to avoid compatibility issues with different token types
+        // Expose the active MediaSession token so OEM music widgets/controls can discover this app.
+        val compatToken = try { audioPlayerService.getMediaSession()?.sessionCompatToken } catch (_: Exception) { null }
+        if (compatToken != null) {
+            mgr.setMediaSessionToken(compatToken)
+        }
 
         mgr.setPriority(NotificationCompat.PRIORITY_LOW)
         mgr.setUseRewindAction(false)

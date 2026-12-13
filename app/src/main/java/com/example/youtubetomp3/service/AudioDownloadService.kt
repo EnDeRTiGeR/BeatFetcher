@@ -20,6 +20,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.OkHttpClient
@@ -31,6 +32,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import com.example.youtubetomp3.newpipe.NewPipeLinkProcessor
 import org.schabi.newpipe.extractor.exceptions.ExtractionException
+import org.schabi.newpipe.extractor.stream.StreamInfo
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import androidx.media3.common.MediaItem
@@ -59,9 +61,11 @@ class AudioDownloadService @Inject constructor(
         youtubeUrl: String,
         title: String,
         onProgress: (Float) -> Unit,
-        onByteProgress: (downloaded: Long, total: Long?) -> Unit = { _, _ -> }
+        onByteProgress: (downloaded: Long, total: Long?) -> Unit = { _, _ -> },
+        streamInfo: StreamInfo? = null
     ): String = withContext(Dispatchers.IO) {
         val videoUrl = youtubeUrl
+        var temporaryOutput: File? = null
         try {
             // Normalize URL using LinkHandler (per NewPipe docs)
             val handler = linkProcessor.normalizeVideoUrl(videoUrl)
@@ -69,7 +73,7 @@ class AudioDownloadService @Inject constructor(
 
             // Fetch stream info
             onProgress(0.1f)
-            val info = run {
+            val info = streamInfo ?: run {
                 var lastErr: Exception? = null
                 var delayMs = 500L
                 repeat(3) { attempt ->
@@ -84,7 +88,7 @@ class AudioDownloadService @Inject constructor(
                         }
                     }
                 }
-                throw IOException("Failed to fetch stream info: ${'$'}{lastErr?.message}", lastErr)
+                throw IOException("Failed to fetch stream info: ${lastErr?.message}", lastErr)
             }
 
             // Pick best audio stream
@@ -99,7 +103,8 @@ class AudioDownloadService @Inject constructor(
             // Prepare output M4A file path
             val outDir = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC)
                 ?: context.filesDir
-            val outFile = File(outDir, "${safeTitle}.$ext")
+            val outFile = File.createTempFile("bf_audio_", ".$ext", outDir)
+            temporaryOutput = outFile
 
             // 1) Download remote audio stream to a local temporary file with byte progress
             val tmpInput = File.createTempFile("yt_audio_", ".dat", context.cacheDir)
@@ -278,7 +283,7 @@ class AudioDownloadService @Inject constructor(
                     // Fallback: single-stream sequential download
                     val request = baseReqBuilder.get().build()
                     httpClient.newCall(request).execute().use { resp ->
-                        if (!resp.isSuccessful) throw IOException("HTTP ${'$'}{resp.code}")
+                        if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
                         val body = resp.body ?: throw IOException("Empty body")
                         val tot = body.contentLength().takeIf { it > 0 } // may be -1 if unknown
                         var downloaded = 0L
@@ -361,7 +366,7 @@ class AudioDownloadService @Inject constructor(
                                             transformerRef = null
                                         } catch (_: Exception) { }
                                         if (cont.isActive) {
-                                            cont.resumeWithException(IOException("Transformation failed: ${'$'}{exportException.message}", exportException))
+                                            cont.resumeWithException(IOException("Transformation failed: ${exportException.message}", exportException))
                                         }
                                     }
                                 })
@@ -435,9 +440,14 @@ class AudioDownloadService @Inject constructor(
 
             onProgress(1.0f)
             return@withContext mediaUri.toString()
+        } catch (e: CancellationException) {
+            temporaryOutput?.delete()
+            throw e
         } catch (e: ExtractionException) {
+            temporaryOutput?.delete()
             throw IOException("Extraction failed: ${e.message}", e)
         } catch (e: Exception) {
+            temporaryOutput?.delete()
             throw IOException("Failed to download MP3: ${e.message}", e)
         }
     }
@@ -449,6 +459,7 @@ class AudioDownloadService @Inject constructor(
         title: String = "local audio",
         onProgress: (Float) -> Unit = {}
     ): String = withContext(Dispatchers.IO) {
+        var temporaryOutput: File? = null
         try {
             onProgress(0.1f)
 
@@ -458,7 +469,8 @@ class AudioDownloadService @Inject constructor(
             // Prepare temporary output in app-specific storage
             val outDir = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC)
                 ?: context.filesDir
-            val outFile = File(outDir, "${safeTitle}.${ext}")
+            val outFile = File.createTempFile("bf_local_", ".$ext", outDir)
+            temporaryOutput = outFile
 
             // 1) Copy source content to a temporary local file
             val tmpVideo = File.createTempFile("input_", ".mp4", context.cacheDir)
@@ -466,9 +478,6 @@ class AudioDownloadService @Inject constructor(
                 context.contentResolver.openInputStream(inputUri)?.use { inp ->
                     tmpVideo.outputStream().use { out -> inp.copyTo(out) }
                 } ?: throw IOException("Failed to open inputUri for reading")
-
-                // Ensure fresh output
-                if (outFile.exists()) outFile.delete()
 
                 // 2) Build MediaItem from the temp file. With audio AAC output requested,
                 //    Media3 will produce audio-only M4A.
@@ -571,7 +580,11 @@ class AudioDownloadService @Inject constructor(
 
             onProgress(1.0f)
             return@withContext mediaUri.toString()
+        } catch (e: CancellationException) {
+            temporaryOutput?.delete()
+            throw e
         } catch (e: Exception) {
+            temporaryOutput?.delete()
             throw IOException("Failed to convert local file: ${e.message}", e)
         }
     }
