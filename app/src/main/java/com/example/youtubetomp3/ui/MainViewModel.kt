@@ -127,6 +127,8 @@ class MainViewModel @Inject constructor(
     private var userQueueHandoffJob: Job? = null
     private var recentUserQueuePaths: List<String> = emptyList()
     private var activePlaylistPaths: List<String>? = null
+    private var shuffleBeforeSavedPlaylist: Boolean? = null
+    private var repeatBeforeSavedPlaylist: Boolean? = null
     private val mediaStoreObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) {
             requestLibraryRefresh()
@@ -303,7 +305,13 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val prefs = context.appDataStore.data.first()
-                _uiState.update { it.copy(savedPlaylists = decodePlaylists(prefs[KEY_SAVED_PLAYLISTS])) }
+                val storedPlaylists = prefs[KEY_SAVED_PLAYLISTS]
+                val playlists = decodePlaylists(storedPlaylists)
+                _uiState.update { it.copy(savedPlaylists = playlists) }
+                val normalized = encodePlaylists(playlists)
+                if (storedPlaylists != null && storedPlaylists != normalized) {
+                    context.appDataStore.edit { it[KEY_SAVED_PLAYLISTS] = normalized }
+                }
             } catch (_: Exception) { }
         }
         registerMediaStoreObserver()
@@ -331,8 +339,14 @@ class MainViewModel @Inject constructor(
                     MediaStore.Audio.Media.MIME_TYPE,
                     MediaStore.Audio.Media.IS_MUSIC
                 )
-                val selection = "${MediaStore.Audio.Media.MIME_TYPE} LIKE ?"
-                val selectionArgs = arrayOf("audio/%")
+                // Only include files stored in Music/ (including its subfolders).
+                // MediaStore's external audio collection otherwise returns recordings and
+                // notification/ringtone audio from all shared-storage directories.
+                val selection = "${MediaStore.Audio.Media.MIME_TYPE} LIKE ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+                val selectionArgs = arrayOf(
+                    "audio/%",
+                    "${android.os.Environment.DIRECTORY_MUSIC}/%"
+                )
                 val sortOrder = MediaStore.Audio.Media.DATE_ADDED + " DESC"
                 val preferences = context.appDataStore.data.first()
                 val otherUris = decodeUriSet(preferences[KEY_OTHER_AUDIO])
@@ -357,7 +371,10 @@ class MainViewModel @Inject constructor(
                             artist = artist,
                             durationMs = duration,
                             uri = uri,
-                            isOtherAudio = uri in otherUris || (c.getInt(isMusicCol) == 0 && uri !in musicUris)
+                            isOtherAudio = uri in otherUris || (
+                                uri !in musicUris &&
+                                    ((duration in 1L until 60_000L) || c.getInt(isMusicCol) == 0)
+                                )
                         )
                         items.add(song)
                     }
@@ -608,16 +625,15 @@ class MainViewModel @Inject constructor(
             try {
                 userQueueHandoffJob?.cancel()
                 userQueueSessionActive = false
-                activePlaylistPaths = null
+                val exitingSavedPlaylist = activePlaylistPaths != null
+                if (exitingSavedPlaylist) clearSavedPlaylistMode(restorePlayerSettings = true)
                 // Resume only if the underlying player has the same item loaded.
                 // After app relaunch, UI may restore `currentlyPlayingPath` but ExoPlayer has no media item prepared yet.
-                val canResume = try {
+                val canResume = if (exitingSavedPlaylist) false else try {
                     val player = audioPlayerService.getPlayer()
                     val curUri = player?.currentMediaItem?.localConfiguration?.uri?.toString()
                     uiState.value.currentlyPlayingPath == filePath && !uiState.value.isPlaying && curUri == filePath
-                } catch (_: Exception) {
-                    false
-                }
+                } catch (_: Exception) { false }
 
                 if (canResume) {
                     Log.d("MainViewModel", "Resuming existing audio instead of re-queueing: $filePath")
@@ -677,6 +693,7 @@ class MainViewModel @Inject constructor(
     }
 
     fun playNextFor(filePath: String) {
+        if (activePlaylistPaths != null) clearSavedPlaylistMode(restorePlayerSettings = true)
         audioPlayerService.playNextInQueue(filePath)
         // Explicit user requests must stay in their chosen order even when shuffle is enabled.
         audioPlayerService.setShuffle(false)
@@ -684,6 +701,7 @@ class MainViewModel @Inject constructor(
     }
 
     fun addToQueue(filePath: String) {
+        if (activePlaylistPaths != null) clearSavedPlaylistMode(restorePlayerSettings = true)
         val state = uiState.value
         val insertAfter = state.userQueue.lastOrNull() ?: state.currentlyPlayingPath
         audioPlayerService.addToQueue(filePath, insertAfter)
@@ -752,6 +770,10 @@ class MainViewModel @Inject constructor(
 
     private fun handleTrackEnded(finishedPath: String?, autoAdvanced: Boolean) {
         val finished = finishedPath ?: uiState.value.currentlyPlayingPath
+        if (activePlaylistPaths != null && !autoAdvanced) {
+            restoreNormalPlaybackAfterSavedPlaylist(finished, advanceAfterFinished = true)
+            return
+        }
         val previousQueue = uiState.value.userQueue
         val finishedWasQueued = finished != null && previousQueue.contains(finished)
         val remaining = if (finished != null) {
@@ -822,14 +844,17 @@ class MainViewModel @Inject constructor(
 
     fun saveShuffledPlaybackAsPlaylist(name: String): Boolean {
         if (!uiState.value.shuffleEnabled) return false
-        return savePlaybackOrderAsPlaylist(name)
+        return savePlaybackOrderAsPlaylist(name, maxTracks = 25)
     }
 
-    private fun savePlaybackOrderAsPlaylist(name: String): Boolean {
+    private fun savePlaybackOrderAsPlaylist(name: String, maxTracks: Int? = null): Boolean {
         val cleanName = name.trim().take(48)
         if (cleanName.isBlank()) return false
         val otherUris = uiState.value.otherAudioSongs.mapTo(mutableSetOf()) { it.uri }
-        val paths = audioPlayerService.getCurrentPlaybackOrderPaths().filterNot { it in otherUris }
+        val paths = audioPlayerService.getCurrentPlaybackOrderPaths()
+            .filterNot { it in otherUris }
+            .distinct()
+            .let { if (maxTracks == null) it else it.take(maxTracks) }
         if (paths.isEmpty()) return false
         viewModelScope.launch(Dispatchers.IO) {
             val existing = uiState.value.savedPlaylists.filterNot { it.name.equals(cleanName, true) }
@@ -844,23 +869,109 @@ class MainViewModel @Inject constructor(
         val available = (uiState.value.librarySongs.map { it.uri } +
             uiState.value.otherAudioSongs.map { it.uri } +
             uiState.value.downloads.map { it.filePath }).toSet()
-        val paths = playlist.songs.filter { it in available }
+        val paths = playlist.songs.distinct().filter { it in available }
         if (paths.isEmpty()) {
             _uiState.update { it.copy(error = "This playlist has no available tracks") }
             return
         }
+        if (activePlaylistPaths == null) {
+            shuffleBeforeSavedPlaylist = uiState.value.shuffleEnabled
+            repeatBeforeSavedPlaylist = uiState.value.repeatOne
+        }
         userQueueHandoffJob?.cancel()
         userQueueSessionActive = false
         activePlaylistPaths = paths
-        _uiState.update { it.copy(userQueue = emptyList(), shuffleEnabled = false, repeatOne = false) }
+        _uiState.update {
+            it.copy(
+                userQueue = emptyList(),
+                shuffleEnabled = false,
+                repeatOne = false,
+                isSavedPlaylistPlaying = true
+            )
+        }
         audioPlayerService.setQueue(paths, 0)
         audioPlayerService.setShuffle(false)
         audioPlayerService.setRepeatOne(false)
     }
 
+    private fun clearSavedPlaylistMode(restorePlayerSettings: Boolean): Pair<Boolean, Boolean> {
+        activePlaylistPaths = null
+        val shuffle = shuffleBeforeSavedPlaylist ?: uiState.value.shuffleEnabled
+        val repeat = repeatBeforeSavedPlaylist ?: uiState.value.repeatOne
+        shuffleBeforeSavedPlaylist = null
+        repeatBeforeSavedPlaylist = null
+        _uiState.update {
+            it.copy(
+                isSavedPlaylistPlaying = false,
+                shuffleEnabled = shuffle,
+                repeatOne = repeat
+            )
+        }
+        if (restorePlayerSettings) {
+            audioPlayerService.setShuffle(shuffle)
+            audioPlayerService.setRepeatOne(repeat)
+        }
+        return shuffle to repeat
+    }
+
+    private fun restoreNormalPlaybackAfterSavedPlaylist(finishedPath: String?, advanceAfterFinished: Boolean) {
+        if (activePlaylistPaths == null) return
+        val (shuffle, repeat) = clearSavedPlaylistMode(restorePlayerSettings = false)
+        val state = uiState.value
+        val libraryPaths = state.librarySongs.map { it.uri }.distinct()
+        val downloadedPaths = state.downloads.map { it.filePath }.distinct()
+        val normalPaths = when {
+            finishedPath != null && finishedPath in libraryPaths -> libraryPaths
+            finishedPath != null && finishedPath in downloadedPaths -> downloadedPaths
+            libraryPaths.isNotEmpty() -> libraryPaths
+            else -> downloadedPaths
+        }
+        if (normalPaths.isEmpty()) {
+            audioPlayerService.stopAudio()
+            audioPlayerService.setShuffle(shuffle)
+            audioPlayerService.setRepeatOne(repeat)
+            return
+        }
+
+        val currentIndex = finishedPath?.let(normalPaths::indexOf)?.takeIf { it >= 0 }
+        val startIndex = when {
+            currentIndex == null -> 0
+            !advanceAfterFinished -> currentIndex
+            currentIndex == normalPaths.lastIndex -> 0
+            else -> currentIndex + 1
+        }
+        if (advanceAfterFinished && normalPaths.size == 1 && normalPaths[0] == finishedPath) {
+            audioPlayerService.stopAudio()
+        } else {
+            val position = if (advanceAfterFinished) 0L else audioPlayerService.getCurrentPosition()
+            audioPlayerService.setQueue(normalPaths, startIndex)
+            if (position > 0L) audioPlayerService.seekTo(position)
+        }
+        audioPlayerService.setShuffle(shuffle)
+        audioPlayerService.setRepeatOne(repeat)
+    }
+
+    fun returnToNormalPlaybackForAppClose() {
+        restoreNormalPlaybackAfterSavedPlaylist(
+            finishedPath = uiState.value.currentlyPlayingPath,
+            advanceAfterFinished = false
+        )
+    }
+
     fun deleteSavedPlaylist(name: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val updated = uiState.value.savedPlaylists.filterNot { it.name == name }
+            context.appDataStore.edit { it[KEY_SAVED_PLAYLISTS] = encodePlaylists(updated) }
+            _uiState.update { it.copy(savedPlaylists = updated) }
+        }
+    }
+
+    fun updateSavedPlaylistOrder(name: String, songs: List<String>) {
+        val uniqueSongs = songs.distinct()
+        viewModelScope.launch(Dispatchers.IO) {
+            val updated = uiState.value.savedPlaylists.map { playlist ->
+                if (playlist.name == name) playlist.copy(songs = uniqueSongs) else playlist
+            }
             context.appDataStore.edit { it[KEY_SAVED_PLAYLISTS] = encodePlaylists(updated) }
             _uiState.update { it.copy(savedPlaylists = updated) }
         }
@@ -899,7 +1010,9 @@ class MainViewModel @Inject constructor(
         (0 until json.length()).mapNotNull { index ->
             val item = json.optJSONObject(index) ?: return@mapNotNull null
             val songsJson = item.optJSONArray("songs") ?: return@mapNotNull null
-            val songs = (0 until songsJson.length()).mapNotNull { songsJson.optString(it).takeIf { value -> value.isNotBlank() } }
+            val songs = (0 until songsJson.length())
+                .mapNotNull { songsJson.optString(it).takeIf { value -> value.isNotBlank() } }
+                .distinct()
             item.optString("name").takeIf { it.isNotBlank() && songs.isNotEmpty() }?.let { SavedPlaylist(it, songs) }
         }
     } catch (_: Exception) { emptyList() }
@@ -1079,6 +1192,7 @@ class MainViewModel @Inject constructor(
         Log.d("MainViewModel", "Stopping audio")
         userQueueHandoffJob?.cancel()
         userQueueSessionActive = false
+        if (activePlaylistPaths != null) clearSavedPlaylistMode(restorePlayerSettings = true)
         audioPlayerService.stopAudio()
     }
 
@@ -1095,12 +1209,14 @@ class MainViewModel @Inject constructor(
 
     // --- Spotify-like controls ---
     fun toggleShuffle() {
+        if (activePlaylistPaths != null) return
         val newVal = !uiState.value.shuffleEnabled
         _uiState.update { it.copy(shuffleEnabled = newVal) }
         audioPlayerService.setShuffle(newVal)
     }
 
     fun toggleRepeatOne() {
+        if (activePlaylistPaths != null) return
         val newVal = !uiState.value.repeatOne
         _uiState.update { it.copy(repeatOne = newVal) }
         audioPlayerService.setRepeatOne(newVal)
@@ -1148,9 +1264,11 @@ class MainViewModel @Inject constructor(
             return
         }
 
-        activePlaylistPaths?.let { paths ->
-            audioPlayerService.setQueue(paths, 0)
-            audioPlayerService.setShuffle(false)
+        if (activePlaylistPaths != null) {
+            restoreNormalPlaybackAfterSavedPlaylist(
+                finishedPath = uiState.value.currentlyPlayingPath,
+                advanceAfterFinished = true
+            )
             return
         }
         if (uiState.value.otherAudioSongs.any { it.uri == uiState.value.currentlyPlayingPath }) {

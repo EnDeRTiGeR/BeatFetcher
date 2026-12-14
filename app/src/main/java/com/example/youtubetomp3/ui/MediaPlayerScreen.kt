@@ -2,12 +2,17 @@ package com.example.youtubetomp3.ui
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
@@ -17,7 +22,10 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.material.icons.Icons
@@ -31,6 +39,7 @@ import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -40,6 +49,8 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -56,9 +67,16 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.youtubetomp3.data.DownloadItem
 import com.example.youtubetomp3.data.LibrarySong
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.ui.input.pointer.pointerInput
@@ -69,6 +87,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.background
 import kotlinx.coroutines.delay
+import androidx.compose.runtime.withFrameNanos
 import coil.compose.AsyncImage
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -121,6 +140,25 @@ fun MediaPlayerScreen(
     var savePlaylistDialog by rememberSaveable { mutableStateOf(false) }
     var saveShuffleOrder by rememberSaveable { mutableStateOf(false) }
     var newPlaylistName by rememberSaveable { mutableStateOf("") }
+    var openPlaylistName by rememberSaveable { mutableStateOf<String?>(null) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var searchExpanded by rememberSaveable { mutableStateOf(false) }
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    val searchFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(searchExpanded) {
+        if (searchExpanded) {
+            withFrameNanos { }
+            searchFocusRequester.requestFocus()
+            keyboardController?.show()
+        }
+    }
+    fun clearSongSearch() {
+        query = ""
+        searchExpanded = false
+        keyboardController?.hide()
+        focusManager.clearFocus()
+    }
 
     @OptIn(ExperimentalMaterial3Api::class)
     val actionsSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -228,51 +266,75 @@ fun MediaPlayerScreen(
                 .fillMaxSize()
                 .padding(horizontal = 16.dp, vertical = 16.dp)
         ) {
-        // Search + Sort controls
-        var query by remember { mutableStateOf("") }
-        var sortByTitle by remember { mutableStateOf(true) }
+        // Search controls
         var selectedSection by rememberSaveable { mutableStateOf("Music") }
-        OutlinedTextField(
-            value = query,
-            onValueChange = { query = it },
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 8.dp),
-            label = { Text("Search songs") },
-            singleLine = true
-        )
+        BackHandler(enabled = selectedSection == "Playlists" && openPlaylistName != null) {
+            openPlaylistName = null
+        }
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.requiredWidth(maxWidth + 8.dp).offset(x = (-4).dp)) {
+                AnimatedVisibility(
+                    visible = searchExpanded,
+                    enter = expandVertically(expandFrom = Alignment.Top, animationSpec = tween(240)) + fadeIn(tween(180)),
+                    exit = shrinkVertically(shrinkTowards = Alignment.Top, animationSpec = tween(220)) + fadeOut(tween(140))
+                ) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        modifier = Modifier.fillMaxWidth().height(52.dp).padding(bottom = 4.dp)
+                            .focusRequester(searchFocusRequester),
+                        placeholder = { Text("Search music") },
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                        trailingIcon = if (query.isNotEmpty()) {
+                            { IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, contentDescription = "Clear search") } }
+                        } else null,
+                        singleLine = true
+                    )
+                }
+            }
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
                 .padding(bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            FilterChip(
-                selected = sortByTitle,
-                onClick = { sortByTitle = true },
-                label = { Text("Sort: Title") }
-            )
-            FilterChip(
-                selected = !sortByTitle,
-                onClick = { sortByTitle = false },
-                label = { Text("Sort: Artist") }
-            )
+            IconButton(
+                onClick = {
+                    searchExpanded = !searchExpanded
+                    if (!searchExpanded) {
+                        keyboardController?.hide()
+                        focusManager.clearFocus()
+                    }
+                }
+            ) {
+                Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.MusicNote, contentDescription = null, modifier = Modifier.size(25.dp))
+                    Icon(
+                        Icons.Default.Search,
+                        contentDescription = if (searchExpanded) "Close search" else "Search music",
+                        modifier = Modifier.align(Alignment.BottomEnd).size(16.dp)
+                            .background(MaterialTheme.colorScheme.surface, CircleShape)
+                    )
+                }
+            }
+            listOf("Music", "Other Audio", "Playlists").forEach { section ->
+                FilterChip(
+                    selected = selectedSection == section,
+                    onClick = {
+                        selectedSection = section
+                        if (section != "Playlists") openPlaylistName = null
+                    },
+                    label = { Text(section) }
+                )
+            }
             AssistChip(
                 onClick = { queueSheetOpen = true },
                 label = { Text("Queue") },
                 leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null) }
             )
-        }
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 8.dp)) {
-            listOf("Music", "Other Audio", "Playlists").forEach { section ->
-                FilterChip(
-                    selected = selectedSection == section,
-                    onClick = { selectedSection = section },
-                    label = { Text(section) }
-                )
-            }
         }
 
         when {
@@ -287,21 +349,47 @@ fun MediaPlayerScreen(
                 }
             }
             selectedSection == "Playlists" -> {
-                if (uiState.savedPlaylists.isEmpty()) {
+                val openedPlaylist = uiState.savedPlaylists.firstOrNull { it.name == openPlaylistName }
+                if (openedPlaylist != null) {
+                    val songsByUri = remember(uiState.librarySongs, uiState.otherAudioSongs, uiState.downloads) {
+                        buildMap {
+                            uiState.librarySongs.forEach { put(it.uri, it) }
+                            uiState.otherAudioSongs.forEach { put(it.uri, it) }
+                            uiState.downloads.forEach { download ->
+                                put(download.filePath, LibrarySong(download.title, download.artist, download.duration?.toLongOrNull() ?: 0L, download.filePath))
+                            }
+                        }
+                    }
+                    SavedPlaylistDetailScreen(
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        playlist = openedPlaylist,
+                        songsByUri = songsByUri,
+                        onBack = { openPlaylistName = null },
+                        onPlay = { viewModel.playSavedPlaylist(openedPlaylist.copy(songs = it)) },
+                        onOrderChanged = { viewModel.updateSavedPlaylistOrder(openedPlaylist.name, it) }
+                    )
+                } else if (uiState.savedPlaylists.isEmpty()) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text("No saved playlists yet. Save the current playback order from Queue.")
                     }
                 } else {
                     LazyColumn(modifier = Modifier.weight(1f)) {
                         items(uiState.savedPlaylists, key = { it.name }) { playlist ->
-                            Card(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 5.dp)
+                                    .clickable { openPlaylistName = playlist.name },
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f))
+                            ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth().padding(12.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Column(Modifier.weight(1f)) {
                                         Text(playlist.name, style = MaterialTheme.typography.titleSmall)
-                                        Text("${playlist.songs.size} tracks · saved in playback order", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text("Tap to open", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                     TextButton(onClick = { viewModel.playSavedPlaylist(playlist) }) { Text("Play") }
                                     TextButton(onClick = { viewModel.deleteSavedPlaylist(playlist.name) }) { Text("Delete") }
@@ -321,19 +409,18 @@ fun MediaPlayerScreen(
                 val listState = rememberLazyListState()
 
                 val sourceSongs = if (selectedSection == "Other Audio") uiState.otherAudioSongs else uiState.librarySongs
-                val filteredSorted = remember(sourceSongs, query, sortByTitle) {
+                val filteredSorted = remember(sourceSongs, query) {
                     val base = sourceSongs.filter { s ->
                         val q = query.trim()
                         if (q.isEmpty()) true else {
                             s.title.contains(q, ignoreCase = true) || (s.artist?.contains(q, ignoreCase = true) == true)
                         }
                     }
-                    if (sortByTitle) base.sortedBy { it.title.lowercase() } else base.sortedBy { (it.artist ?: "").lowercase() }
+                    base.sortedBy { it.title.lowercase() }
                 }
-                val groups = remember(filteredSorted, sortByTitle) {
+                val groups = remember(filteredSorted) {
                     filteredSorted.groupBy { item ->
-                        val key = if (sortByTitle) item.title else (item.artist ?: "")
-                        key.firstOrNull()?.uppercaseChar() ?: '#'
+                        item.title.firstOrNull()?.uppercaseChar() ?: '#'
                     }.toSortedMap(compareBy { it })
                 }
                 val sectionIndexMap = remember(groups) {
@@ -341,7 +428,7 @@ fun MediaPlayerScreen(
                     buildMap<Char, Int> {
                         groups.forEach { (ch, list) ->
                             this[ch] = idx
-                            idx += list.size + 1 // +1 for header
+                        idx += list.size + 1 // one row header plus its tracks
                         }
                     }
                 }
@@ -349,8 +436,15 @@ fun MediaPlayerScreen(
                 Box(modifier = Modifier.weight(1f)) {
                     LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
                         groups.forEach { (ch, list) ->
-                            item {
-                                Surface(color = MaterialTheme.colorScheme.surface) {
+                            item(key = "section-$ch") {
+                                Surface(
+                                    modifier = Modifier.animateItem(
+                                        fadeInSpec = tween(180),
+                                        placementSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                                        fadeOutSpec = tween(120)
+                                    ),
+                                    color = MaterialTheme.colorScheme.surface
+                                ) {
                                     Text(
                                         text = ch.toString(),
                                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
@@ -360,7 +454,7 @@ fun MediaPlayerScreen(
                                     )
                                 }
                             }
-                            items(list) { song ->
+                            items(items = list, key = { it.uri }) { song ->
                                 val isCurrent = uiState.currentlyPlayingPath == song.uri
                                 val matchingDownload = remember(uiState.downloads, song.uri, song.title) {
                                     // Primary: exact path match
@@ -383,6 +477,14 @@ fun MediaPlayerScreen(
                                         }
                                 }
                                 LibrarySongRow(
+                                    modifier = Modifier.animateItem(
+                                        fadeInSpec = tween(180),
+                                        placementSpec = spring(
+                                            dampingRatio = Spring.DampingRatioMediumBouncy,
+                                            stiffness = Spring.StiffnessMediumLow
+                                        ),
+                                        fadeOutSpec = tween(120)
+                                    ),
                                     song = song,
                                     download = matchingDownload,
                                     isPlaying = uiState.isPlaying && isCurrent,
@@ -394,7 +496,10 @@ fun MediaPlayerScreen(
                                         actionsOpenKey += 1
                                         actionsSheetOpen = true
                                     },
-                                    onPlay = { viewModel.playAudio(song.uri) },
+                                    onPlay = {
+                                        clearSongSearch()
+                                        viewModel.playAudio(song.uri)
+                                    },
                                     onPause = { viewModel.pauseAudio() },
                                     onStop = { viewModel.stopAudio() }
                                 )
@@ -538,6 +643,8 @@ fun MediaPlayerScreen(
                         durationMs = uiState.playbackDurationMs,
                         shuffleEnabled = uiState.shuffleEnabled,
                         repeatOne = uiState.repeatOne,
+                        allowShuffle = !uiState.isSavedPlaylistPlaying,
+                        allowRepeatOne = !uiState.isSavedPlaylistPlaying,
                         onToggleShuffle = {
                             val newState = !uiState.shuffleEnabled
                             viewModel.toggleShuffle()
@@ -706,7 +813,10 @@ fun MediaPlayerScreen(
                         var idx = 1
                         bubble(idx, if (isPlayingThis) "Pause" else "Play") {
                             actionsSheetOpen = false
-                            if (isPlayingThis) viewModel.pauseAudio() else viewModel.playAudio(song.uri)
+                            if (isPlayingThis) viewModel.pauseAudio() else {
+                                clearSongSearch()
+                                viewModel.playAudio(song.uri)
+                            }
                         }
                         idx += 1
                         bubble(idx, "Stop") {
@@ -855,6 +965,218 @@ fun MediaPlayerScreen(
 
 
 @Composable
+@OptIn(ExperimentalFoundationApi::class)
+private fun SavedPlaylistDetailScreen(
+    modifier: Modifier = Modifier,
+    playlist: com.example.youtubetomp3.data.SavedPlaylist,
+    songsByUri: Map<String, LibrarySong>,
+    onBack: () -> Unit,
+    onPlay: (List<String>) -> Unit,
+    onOrderChanged: (List<String>) -> Unit
+) {
+    var orderedPaths by remember(playlist.name, playlist.songs) {
+        mutableStateOf(playlist.songs.distinct())
+    }
+    val orderRef = remember(playlist.name) { mutableStateOf(orderedPaths) }
+    SideEffect { orderRef.value = orderedPaths }
+    var draggingPath by remember { mutableStateOf<String?>(null) }
+    var dragCenterY by remember { mutableFloatStateOf(0f) }
+    var edgeScrollDirection by remember { mutableIntStateOf(0) }
+    var autoScrollJob by remember { mutableStateOf<Job?>(null) }
+    val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+    val edgeScrollZonePx = with(LocalDensity.current) { 72.dp.toPx() }
+    val primary = MaterialTheme.colorScheme.primary
+    val secondary = MaterialTheme.colorScheme.tertiary
+    val shape = RoundedCornerShape(20.dp)
+
+    fun moveDraggedSong(direction: Int) {
+        if (direction == 0) return
+        val draggedPath = draggingPath ?: return
+        val order = orderRef.value
+        val from = order.indexOf(draggedPath)
+        if (from < 0) return
+        val neighborIndex = from + direction
+        val neighborPath = order.getOrNull(neighborIndex) ?: return
+        val visibleItems = listState.layoutInfo.visibleItemsInfo
+        val draggedInfo = visibleItems.firstOrNull { it.key == draggedPath } ?: return
+        val neighborInfo = visibleItems.firstOrNull { it.key == neighborPath } ?: return
+        val draggedCenter = dragCenterY.takeIf { it != 0f }
+            ?: (draggedInfo.offset + draggedInfo.size / 2f)
+        val neighborCenter = neighborInfo.offset + neighborInfo.size / 2f
+        val crossed = if (direction > 0) draggedCenter > neighborCenter else draggedCenter < neighborCenter
+        if (!crossed) return
+
+        val nextOrder = order.toMutableList().apply {
+            add(neighborIndex, removeAt(from))
+        }
+        orderRef.value = nextOrder
+        orderedPaths = nextOrder
+    }
+
+    Column(modifier) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            TextButton(onClick = onBack) { Text("‹  Playlists") }
+            FilledTonalButton(onClick = { onPlay(orderedPaths.distinct()) }, enabled = orderedPaths.isNotEmpty()) {
+                Icon(Icons.Default.PlayArrow, contentDescription = null)
+                Spacer(Modifier.width(6.dp))
+                Text("Play")
+            }
+        }
+
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(bottom = 18.dp)
+        ) {
+            itemsIndexed(orderedPaths, key = { _, path -> path }) { index, path ->
+                val song = songsByUri[path]
+                val isDragging = draggingPath == path
+                val dragScale by animateFloatAsState(
+                    targetValue = if (isDragging) 1.045f else 1f,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessMedium
+                    ),
+                    label = "playlist-drag-scale"
+                )
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(
+                            if (isDragging) Modifier else Modifier.animateItem(
+                                placementSpec = spring(
+                                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                                    stiffness = Spring.StiffnessMediumLow
+                                )
+                            )
+                        )
+                        .padding(vertical = 5.dp)
+                        .graphicsLayer {
+                            val draggedInfo = if (draggingPath == path) {
+                                listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == path }
+                            } else null
+                            translationY = draggedInfo?.let { dragCenterY - (it.offset + it.size / 2f) } ?: 0f
+                            scaleX = dragScale
+                            scaleY = dragScale
+                        }
+                        .shadow(
+                            elevation = if (isDragging) 14.dp else 5.dp,
+                            shape = shape,
+                            ambientColor = primary.copy(alpha = if (isDragging) 0.34f else 0.13f),
+                            spotColor = secondary.copy(alpha = if (isDragging) 0.30f else 0.11f)
+                        )
+                        .pointerInput(path) {
+                            detectDragGesturesAfterLongPress(
+                                onDragStart = {
+                                    draggingPath = path
+                                    edgeScrollDirection = 0
+                                    val item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == path }
+                                    dragCenterY = item?.let { it.offset + it.size / 2f } ?: 0f
+                                },
+                                onDragEnd = {
+                                    draggingPath = null
+                                    dragCenterY = 0f
+                                    edgeScrollDirection = 0
+                                    autoScrollJob?.cancel()
+                                    autoScrollJob = null
+                                    onOrderChanged(orderRef.value.distinct())
+                                },
+                                onDragCancel = {
+                                    draggingPath = null
+                                    dragCenterY = 0f
+                                    edgeScrollDirection = 0
+                                    autoScrollJob?.cancel()
+                                    autoScrollJob = null
+                                },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    dragCenterY += dragAmount.y
+                                    val initialLayout = listState.layoutInfo
+                                    val initialDraggedInfo = initialLayout.visibleItemsInfo.firstOrNull { it.key == path } ?: return@detectDragGesturesAfterLongPress
+                                    edgeScrollDirection = when {
+                                        dragCenterY < initialLayout.viewportStartOffset + edgeScrollZonePx -> -1
+                                        dragCenterY > initialLayout.viewportEndOffset - edgeScrollZonePx -> 1
+                                        else -> 0
+                                    }
+                                    if (edgeScrollDirection != 0 && autoScrollJob?.isActive != true) {
+                                        autoScrollJob = scope.launch {
+                                            while (edgeScrollDirection != 0 && draggingPath == path) {
+                                                val layout = listState.layoutInfo
+                                                val edgeDistance = if (edgeScrollDirection < 0) {
+                                                    dragCenterY - layout.viewportStartOffset
+                                                } else {
+                                                    layout.viewportEndOffset - dragCenterY
+                                                }
+                                                val intensity = (1f - edgeDistance / edgeScrollZonePx).coerceIn(0f, 1f)
+                                                listState.scrollBy(edgeScrollDirection * (2f + intensity * 6f))
+                                                withFrameNanos { }
+                                                moveDraggedSong(edgeScrollDirection)
+                                                delay(16)
+                                            }
+                                        }
+                                    }
+                                    val visibleItems = listState.layoutInfo.visibleItemsInfo
+                                    if (visibleItems.none { it.key == path }) return@detectDragGesturesAfterLongPress
+
+                                    val direction = dragAmount.y.compareTo(0f)
+                                    // Swap one adjacent row at a time after crossing its midpoint.
+                                    if (visibleItems.any { it.key == path }) moveDraggedSong(direction)
+                                }
+                            )
+                        },
+                    shape = shape,
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (isDragging) MaterialTheme.colorScheme.surfaceContainerHighest else MaterialTheme.colorScheme.surfaceContainerLow
+                    ),
+                    border = BorderStroke(1.dp, primary.copy(alpha = if (isDragging) 0.65f else 0.22f))
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 13.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = (index + 1).toString().padStart(2, '0'),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = primary,
+                            modifier = Modifier.width(30.dp)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(42.dp)
+                                .background(Brush.linearGradient(listOf(primary.copy(alpha = 0.22f), secondary.copy(alpha = 0.16f))), RoundedCornerShape(14.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.MusicNote, contentDescription = null, tint = primary)
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                song?.title ?: android.net.Uri.parse(path).lastPathSegment ?: "Unavailable track",
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1
+                            )
+                            Text(
+                                listOfNotNull(song?.artist?.takeIf { it.isNotBlank() }, song?.durationMs?.takeIf { it > 0 }?.let(::formatTime)).ifEmpty { listOf("In saved order") }.joinToString(" · "),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                        }
+                        Text("⠿", style = MaterialTheme.typography.titleMedium, color = primary.copy(alpha = 0.8f))
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+@Composable
 private fun PlayerItemRow(
     item: DownloadItem,
     isPlaying: Boolean,
@@ -903,6 +1225,7 @@ private fun PlayerItemRow(
 @OptIn(ExperimentalMaterial3Api::class)
 fun LibrarySongRow(
     song: LibrarySong,
+    modifier: Modifier = Modifier,
     download: DownloadItem?,
     isPlaying: Boolean,
     positionMs: Long,
@@ -913,7 +1236,7 @@ fun LibrarySongRow(
     onStop: () -> Unit,
 ) {
     Card(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .combinedClickable(
                 onClick = {
@@ -994,6 +1317,8 @@ private fun NowPlayingControls(
     durationMs: Long,
     shuffleEnabled: Boolean,
     repeatOne: Boolean,
+    allowShuffle: Boolean,
+    allowRepeatOne: Boolean,
     onToggleShuffle: () -> Unit,
     onPrev: () -> Unit,
     onPlay: () -> Unit,
@@ -1079,14 +1404,16 @@ private fun NowPlayingControls(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                IconButton(onClick = onToggleShuffle) {
-                    Icon(
-                        Icons.Default.Shuffle,
-                        contentDescription = "Shuffle",
-                        tint = if (shuffleEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.scale(shuffleScale)
-                    )
-                }
+                if (allowShuffle) {
+                    IconButton(onClick = onToggleShuffle) {
+                        Icon(
+                            Icons.Default.Shuffle,
+                            contentDescription = "Shuffle",
+                            tint = if (shuffleEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.scale(shuffleScale)
+                        )
+                    }
+                } else Spacer(Modifier.width(48.dp))
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = onPrev) { Icon(Icons.Default.SkipPrevious, contentDescription = "Previous") }
@@ -1101,25 +1428,27 @@ private fun NowPlayingControls(
                     IconButton(onClick = onNext) { Icon(Icons.Default.SkipNext, contentDescription = "Next") }
                 }
 
-                IconButton(onClick = onToggleRepeatOne) {
-                    if (repeatOne) {
-                        BadgedBox(badge = { Badge { Text("1") } }) {
+                if (allowRepeatOne) {
+                    IconButton(onClick = onToggleRepeatOne) {
+                        if (repeatOne) {
+                            BadgedBox(badge = { Badge { Text("1") } }) {
+                                Icon(
+                                    Icons.Default.Repeat,
+                                    contentDescription = "Repeat One",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.scale(repeatScale)
+                                )
+                            }
+                        } else {
                             Icon(
                                 Icons.Default.Repeat,
                                 contentDescription = "Repeat One",
-                                tint = MaterialTheme.colorScheme.primary,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.scale(repeatScale)
                             )
                         }
-                    } else {
-                        Icon(
-                            Icons.Default.Repeat,
-                            contentDescription = "Repeat One",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.scale(repeatScale)
-                        )
                     }
-                }
+                } else Spacer(Modifier.width(48.dp))
             }
         }
     }

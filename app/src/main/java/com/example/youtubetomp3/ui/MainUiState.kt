@@ -32,6 +32,7 @@ data class MainUiState(
     val currentVideoId: String? = null,
     val shuffleEnabled: Boolean = false,
     val repeatOne: Boolean = false,
+    val isSavedPlaylistPlaying: Boolean = false,
     /** Songs explicitly added by the user via Add to Queue / Play Next. */
     val userQueue: List<String> = emptyList(),
     /** When true, after the user queue finishes BeatFetchr starts an auto recommendation queue. */

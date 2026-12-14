@@ -46,6 +46,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.graphicsLayer
@@ -96,6 +99,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.edit
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -898,6 +902,15 @@ private fun SplashScreen(onFinished: () -> Unit) {
         }
     }
 
+    override fun onDestroy() {
+        // Keep background playback alive, but leave a saved-playlist-only queue behind
+        // when the user explicitly closes BeatFetcher.
+        if (isFinishing && !isChangingConfigurations) {
+            mainViewModel.returnToNormalPlaybackForAppClose()
+        }
+        super.onDestroy()
+    }
+
     private fun requestStoragePermissions() {
         try {
             val permissionsToRequest = mutableListOf<String>()
@@ -1109,11 +1122,22 @@ fun YouTubeToMP3Screen(
     val context = LocalContext.current
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
-    val ytRegex = remember { Regex("(https?://)?(www\\.)?(youtube\\.com|youtu\\.be)/[\\w\\-\\?=&]+") }
+    val ytRegex = remember { Regex("(https?://)?(www\\.)?(youtube\\.com|youtu\\.be)/[\\w\\-\\?=&]+", RegexOption.IGNORE_CASE) }
 
     var urlInput by remember { mutableStateOf(TextFieldValue("")) }
     var hasHandledSharedUrl by remember { mutableStateOf(false) }
     var isInternetAvailable by remember { mutableStateOf(true) }
+
+    fun pasteYouTubeMusicLink() {
+        val clip = clipboard.getText()?.text?.toString()?.trim().orEmpty()
+        val extracted = ytRegex.find(clip)?.value?.trimEnd('.', ',', ')', ']', '}')
+        if (extracted != null) {
+            urlInput = TextFieldValue(extracted)
+            viewModel.onUrlInputChanged(extracted)
+        } else if (clip.isNotBlank()) {
+            Toast.makeText(context, "Please copy a valid YouTube music link first", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     // Consider any visible progress or indeterminate state as converting
     val isConverting = uiState.isLoading || uiState.progressIndeterminate ||
@@ -1206,64 +1230,53 @@ fun YouTubeToMP3Screen(
         }
 
         // URL Input
-        OutlinedTextField(
-            value = urlInput,
-            onValueChange = {
-                urlInput = it
-                viewModel.onUrlInputChanged(it.text)
-            },
-            label = { Text("YouTube URL") },
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 16.dp)
-                .combinedClickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = { /* no-op: prevent focus */ },
-                    onDoubleClick = {
-                        val clip = clipboard.getText()?.text?.toString().orEmpty()
-                        if (clip.isNotBlank()) {
-                            val extracted = ytRegex.find(clip)?.value
-                            if (extracted != null) {
-                                urlInput = TextFieldValue(extracted)
-                                viewModel.onUrlInputChanged(extracted)
-                            } else {
-                                Toast.makeText(context, "Please paste a valid YouTube link", Toast.LENGTH_SHORT).show()
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = urlInput,
+                onValueChange = {
+                    urlInput = it
+                    viewModel.onUrlInputChanged(it.text)
+                },
+                label = { Text("YouTube Music link") },
+                trailingIcon = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (urlInput.text.isNotBlank()) {
+                            IconButton(onClick = {
+                                urlInput = TextFieldValue("")
+                                viewModel.onUrlInputChanged("")
+                            }) {
+                                Icon(Icons.Default.Clear, contentDescription = "Clear URL")
                             }
                         }
-                    }
-                ),
-            placeholder = { Text("https://www.youtube.com/watch?v=...") },
-            enabled = isInternetAvailable,
-            readOnly = true,
-            singleLine = true,
-            trailingIcon = {
-                Row {
-                    if (urlInput.text.isNotBlank()) {
-                        IconButton(onClick = {
-                            urlInput = TextFieldValue("")
-                            viewModel.onUrlInputChanged("")
-                        }) {
-                            Icon(Icons.Default.Clear, contentDescription = "Clear URL")
+                        IconButton(onClick = { pasteYouTubeMusicLink() }) {
+                            Icon(Icons.Default.ContentPaste, contentDescription = "Paste URL")
                         }
                     }
-                    IconButton(onClick = {
-                        val clip = clipboard.getText()?.text?.toString().orEmpty()
-                        if (clip.isNotBlank()) {
-                            val extracted = ytRegex.find(clip)?.value
-                            if (extracted != null) {
-                                urlInput = TextFieldValue(extracted)
-                                viewModel.onUrlInputChanged(extracted)
-                            } else {
-                                Toast.makeText(context, "Please paste a valid YouTube link", Toast.LENGTH_SHORT).show()
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            val firstUp = waitForUpOrCancellation(pass = PointerEventPass.Initial)
+                                ?: return@awaitEachGesture
+                            val secondDown = withTimeoutOrNull(viewConfiguration.doubleTapTimeoutMillis) {
+                                awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            }
+                            if (secondDown != null && waitForUpOrCancellation(pass = PointerEventPass.Initial) != null) {
+                                pasteYouTubeMusicLink()
                             }
                         }
-                    }) {
-                        Icon(Icons.Default.ContentPaste, contentDescription = "Paste URL")
-                    }
-                }
-            }
-        )
+                    },
+                placeholder = { Text("Copy-Paste or Share the YouTube Music link") },
+                enabled = isInternetAvailable,
+                readOnly = true,
+                singleLine = true
+            )
+        }
 
         // YouTube Video Preview
         if (uiState.currentVideoId != null && isInternetAvailable) {
